@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 
+import { DEFAULT_DEVICE_SETTINGS } from '@/types/folix';
 import type {
     AppBootstrapState,
     AppointmentFilterInput,
@@ -13,10 +14,12 @@ import type {
     CreateClientInput,
     CreatePaymentInput,
     CreateServiceRecordInput,
+    DeviceSettings,
     EnqueueOutboxInput,
     OutboxItem,
     PaymentRow,
     ServiceRecordRow,
+    SupportDiagnostics,
     SyncOperationResult,
     UpdateAppointmentStatusInput,
     UpdateClientInput,
@@ -26,6 +29,7 @@ import type {
 const BROWSER_META_KEY = 'folix-desktop-browser-meta';
 const BROWSER_TOKEN_KEY = 'folix-desktop-browser-token';
 const BROWSER_OUTBOX_KEY = 'folix-desktop-browser-outbox';
+const BROWSER_DEVICE_SETTINGS_KEY = 'folix-desktop-device-settings';
 
 export function isTauriRuntime(): boolean {
     return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -472,6 +476,65 @@ export async function createPaymentLocal(
         return invoke<PaymentRow>('create_payment_local', { input });
     }
     throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function getDeviceSettings(): Promise<DeviceSettings> {
+    const raw = isTauriRuntime()
+        ? await invoke<string | null>('get_device_settings')
+        : window.localStorage.getItem(BROWSER_DEVICE_SETTINGS_KEY);
+
+    if (!raw) {
+        return { ...DEFAULT_DEVICE_SETTINGS };
+    }
+
+    try {
+        const parsed = JSON.parse(raw) as Partial<DeviceSettings>;
+        return { ...DEFAULT_DEVICE_SETTINGS, ...parsed };
+    } catch {
+        return { ...DEFAULT_DEVICE_SETTINGS };
+    }
+}
+
+export async function saveDeviceSettings(
+    settings: DeviceSettings,
+): Promise<void> {
+    const serialized = JSON.stringify(settings);
+    if (isTauriRuntime()) {
+        return invoke<void>('save_device_settings', {
+            settingsJson: serialized,
+        });
+    }
+    window.localStorage.setItem(BROWSER_DEVICE_SETTINGS_KEY, serialized);
+}
+
+export async function exportLocalBackup(destPath: string): Promise<string> {
+    if (isTauriRuntime()) {
+        return invoke<string>('export_local_backup', { destPath });
+    }
+    throw new Error('Local database backup requires the desktop app.');
+}
+
+export async function getSupportDiagnostics(): Promise<SupportDiagnostics> {
+    if (isTauriRuntime()) {
+        return invoke<SupportDiagnostics>('get_support_diagnostics');
+    }
+
+    const meta = readBrowserMeta();
+    const outbox = readBrowserOutbox();
+    return {
+        appVersion: '0.3.0',
+        os: 'browser',
+        arch: 'preview',
+        deviceId: meta.deviceId,
+        schemaVersion: 2,
+        dbSizeBytes: 0,
+        apiHost: meta.apiBaseUrl,
+        lastSyncedAt: meta.lastSyncedAt,
+        pendingOutboxCount: outbox.filter((i) => i.status === 'pending').length,
+        failedOutboxCount: outbox.filter((i) => i.status === 'failed').length,
+        conflictOutboxCount: outbox.filter((i) => i.status === 'conflict')
+            .length,
+    };
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

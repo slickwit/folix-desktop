@@ -17,6 +17,9 @@ importers:
       '@tauri-apps/api':
         specifier: ^2
         version: 2.13.0
+      '@tauri-apps/plugin-dialog':
+        specifier: ^2.9.0
+        version: 2.9.0
       '@tauri-apps/plugin-opener':
         specifier: ^2
         version: 2.7.3
@@ -44,6 +47,9 @@ importers:
       shadcn:
         specifier: ^4.24.1
         version: 4.24.1
+      tauri-plugin-thermal-printer:
+        specifier: ^2.2.0
+        version: 2.2.0
       tw-animate-css:
         specifier: ^1.5.0
         version: 1.5.0
@@ -1368,6 +1374,9 @@ packages:
     engines: {node: '>= 10'}
     hasBin: true
 
+  '@tauri-apps/plugin-dialog@2.9.0':
+    resolution: {integrity: sha512-2IMHbcnBGurmEEe88uPd3/okUZdL9RgAkQem7N1lNWDnegsnQufHyeu79sIm+A20GeN34jZlxj5KEckAQIWk6w==}
+
   '@tauri-apps/plugin-opener@2.7.3':
     resolution: {integrity: sha512-Nm+v7vLBCDzYZxrmCJhpMgtPsPsKt5myMs7SMU/aBjPOmAFI1RrHfhMz7t5KlxjMOzRcelyNq1/j0pmC9SmBVA==}
 
@@ -2545,6 +2554,9 @@ packages:
   tapable@2.3.6:
     resolution: {integrity: sha512-PLvwBVHOkT+I3o03s88ZTNf9xid1+7kS5qGKxIXUsC8iEfpmvRYCzptLiajDcpbS8tVmMUlAFQk9NdgF1UUQWA==}
     engines: {node: '>=6'}
+
+  tauri-plugin-thermal-printer@2.2.0:
+    resolution: {integrity: sha512-C+ItILuwKrCu6CH0IBh6Dfd7tBZyEdKhagtEMS0Qbj115AK4Z7SKU+5EpahUVhuH65pe7VXmFMOWJyA1fo/kJA==}
 
   tiny-invariant@1.3.3:
     resolution: {integrity: sha512-+FbBPE1o9QAYvviau/qC5SE3caw21q3xkvWKBtja5vgqOWIHHJ3ioaq1VPfn/Szqctz2bU/oYeKd9/z5BL+PVg==}
@@ -4090,6 +4102,10 @@ snapshots:
       '@tauri-apps/cli-win32-ia32-msvc': 2.13.1
       '@tauri-apps/cli-win32-x64-msvc': 2.13.1
 
+  '@tauri-apps/plugin-dialog@2.9.0':
+    dependencies:
+      '@tauri-apps/api': 2.13.0
+
   '@tauri-apps/plugin-opener@2.7.3':
     dependencies:
       '@tauri-apps/api': 2.13.0
@@ -5222,6 +5238,10 @@ snapshots:
   tailwindcss@4.3.5: {}
 
   tapable@2.3.6: {}
+
+  tauri-plugin-thermal-printer@2.2.0:
+    dependencies:
+      '@tauri-apps/api': 2.13.0
 
   tiny-invariant@1.3.3: {}
 

@@ -372,3 +372,53 @@ export type SyncBatchResponse = {
     server_time: string;
     results: SyncOperationResult[];
 };
+
+// ---------------------------------------------------------------------------
+// Local Device Settings, Thermal Printing & Support Diagnostics
+// ---------------------------------------------------------------------------
+
+export type PrintMode = 'system' | 'thermal';
+export type ThermalPaperWidth = '58mm' | '80mm';
+
+export type DeviceSettings = {
+    printMode: PrintMode;
+    printerTarget: string;
+    manualNetworkAddress: string;
+    useManualNetwork: boolean;
+    paperWidth: ThermalPaperWidth;
+    autoCut: boolean;
+    beepOnPrint: boolean;
+    openCashDrawerOnCash: boolean;
+};
+
+export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = {
+    printMode: 'system',
+    printerTarget: '',
+    manualNetworkAddress: '',
+    useManualNetwork: false,
+    paperWidth: '58mm',
+    autoCut: true,
+    beepOnPrint: false,
+    openCashDrawerOnCash: false,
+};
+
+export type ThermalPrinterInfo = {
+    name: string;
+    interface_type: string;
+    identifier: string;
+    status: string;
+};
+
+export type SupportDiagnostics = {
+    appVersion: string;
+    os: string;
+    arch: string;
+    deviceId: string;
+    schemaVersion: number;
+    dbSizeBytes: number;
+    apiHost: string;
+    lastSyncedAt: string | null;
+    pendingOutboxCount: number;
+    failedOutboxCount: number;
+    conflictOutboxCount: number;
+};

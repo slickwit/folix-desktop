@@ -28,10 +28,12 @@ import { formatPhpCentavos, parseMajorToMinorHalfUp } from '@/lib/billing-math';
 import { scheduleDebouncedSync } from '@/lib/sync-engine';
 import {
     createPaymentLocal,
+    getDeviceSettings,
     listPayments,
     listServiceRecords,
 } from '@/lib/tauri-db';
-import type { PaymentRow } from '@/types/folix';
+import { printReceiptWithFallback } from '@/lib/thermal-printer';
+import { DEFAULT_DEVICE_SETTINGS, type PaymentRow } from '@/types/folix';
 
 const SELECT_CLASS =
     'flex h-9 w-full rounded-lg border border-input bg-card px-3 text-sm text-foreground shadow-2xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30';
@@ -39,8 +41,19 @@ const SELECT_CLASS =
 export function PaymentsPage() {
     const queryClient = useQueryClient();
     const [searchParams, setSearchParams] = useSearchParams();
-    const { labels, paymentMethods, acceptsThirdPartyPayers, currency } =
-        useTerminology();
+    const {
+        organization,
+        labels,
+        paymentMethods,
+        acceptsThirdPartyPayers,
+        currency,
+    } = useTerminology();
+
+    const deviceSettingsQuery = useQuery({
+        queryKey: ['device-settings'],
+        queryFn: getDeviceSettings,
+    });
+    const deviceSettings = deviceSettingsQuery.data ?? DEFAULT_DEVICE_SETTINGS;
 
     const [search, setSearch] = useState('');
     const [dialogOpen, setDialogOpen] = useState(false);
@@ -93,12 +106,15 @@ export function PaymentsPage() {
     useEffect(() => {
         const paramRecordId = searchParams.get('serviceRecordId');
         const paramClientId = searchParams.get('clientId');
-        if (!paramRecordId && !paramClientId) {
+        const paramNewPayment = searchParams.get('newPayment');
+        if (!paramRecordId && !paramClientId && paramNewPayment !== '1') {
             return;
         }
         const match = paramRecordId
             ? unpaidRecords.find((r) => r.id === paramRecordId)
-            : unpaidRecords.find((r) => r.clientId === paramClientId);
+            : paramClientId
+              ? unpaidRecords.find((r) => r.clientId === paramClientId)
+              : unpaidRecords[0];
         if (match) {
             setSelectedRecordId(match.id);
             setAmountMajor((match.remainingBalanceCentavos / 100).toFixed(2));
@@ -191,7 +207,18 @@ export function PaymentsPage() {
             ]);
             scheduleDebouncedSync(queryClient);
             setDialogOpen(false);
-            setReceiptPayment(created);
+            if (deviceSettings.printMode === 'thermal') {
+                void printReceiptWithFallback({
+                    payment: created,
+                    organization,
+                    paymentMethods,
+                    settings: deviceSettings,
+                    onFallbackOpen: (fallbackPayment) =>
+                        setReceiptPayment(fallbackPayment),
+                });
+            } else {
+                setReceiptPayment(created);
+            }
         } catch (err) {
             setFormError(
                 err instanceof Error
@@ -355,7 +382,21 @@ export function PaymentsPage() {
                                                 variant="outline"
                                                 size="xs"
                                                 onClick={() =>
-                                                    setReceiptPayment(payment)
+                                                    void printReceiptWithFallback(
+                                                        {
+                                                            payment,
+                                                            organization,
+                                                            paymentMethods,
+                                                            settings:
+                                                                deviceSettings,
+                                                            onFallbackOpen: (
+                                                                fallbackPayment,
+                                                            ) =>
+                                                                setReceiptPayment(
+                                                                    fallbackPayment,
+                                                                ),
+                                                        },
+                                                    )
                                                 }
                                             >
                                                 <Receipt className="size-3.5" />
