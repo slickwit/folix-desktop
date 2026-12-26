@@ -243,3 +243,33 @@
 *::-webkit-scrollbar-corner {
     background: transparent;
 }
+
+@page {
+    size: auto;
+    margin: 12mm;
+}
+
+@media print {
+    html,
+    body {
+        background: #ffffff !important;
+        color: #0f172a !important;
+    }
+
+    .no-print {
+        display: none !important;
+    }
+
+    .folix-print-receipt {
+        position: fixed !important;
+        inset: 0 !important;
+        z-index: 9999 !important;
+        background: #ffffff !important;
+        color: #0f172a !important;
+        padding: 16px !important;
+        border: none !important;
+        box-shadow: none !important;
+        max-height: none !important;
+        overflow: visible !important;
+    }
+}
