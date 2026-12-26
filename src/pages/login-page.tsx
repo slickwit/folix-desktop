@@ -1,6 +1,7 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, Loader2, Monitor, Moon, Server, Sun } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import { AppLogo } from '@/components/app-logo';
 import { useTheme } from '@/components/theme-provider';
@@ -16,12 +17,18 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { loginWithSanctum, normalizeBaseUrl } from '@/lib/api-client';
+import { runBidirectionalSync } from '@/lib/sync-engine';
 import { useSyncStore } from '@/stores/sync-store';
 
 export function LoginPage() {
     const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
+    const queryClient = useQueryClient();
     const { theme, cycleTheme } = useTheme();
-    const { apiBaseUrl, deviceId, saveSession } = useSyncStore();
+    const { apiBaseUrl, deviceId, userProfile, pendingCount, saveSession } =
+        useSyncStore();
+
+    const isReauth = searchParams.get('reauth') === '1';
 
     const [serverUrl, setServerUrl] = useState(
         apiBaseUrl ||
@@ -29,7 +36,9 @@ export function LoginPage() {
                 ? 'http://localhost:8000'
                 : 'https://app.folix.ph'),
     );
-    const [email, setEmail] = useState('');
+    const [email, setEmail] = useState(
+        isReauth ? (userProfile?.email ?? '') : '',
+    );
     const [password, setPassword] = useState('');
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -47,15 +56,27 @@ export function LoginPage() {
                 apiBaseUrl: serverUrl,
                 email,
                 password,
-                deviceName: `folix-desktop-${deviceId.slice(0, 8) || 'local'}`,
+                deviceId: deviceId || crypto.randomUUID(),
+                deviceName: `Folix Desktop (${deviceId.slice(0, 8) || 'local'})`,
             });
 
             await saveSession({
                 token: response.token,
                 apiBaseUrl: normalizeBaseUrl(serverUrl),
-                activeOrgId: response.activeOrgId,
-                userProfileJson: JSON.stringify(response.user),
+                activeOrgId: response.organization.id,
+                userProfileJson: JSON.stringify({
+                    id: response.user.id,
+                    name: response.user.name,
+                    email: response.user.email,
+                    role: response.user.role,
+                    organizationName: response.organization.name,
+                    organizationSlogan: response.organization.slogan,
+                    permissions: response.user.permissions,
+                }),
             });
+
+            // Kick off immediate bidirectional sync (push pending first, then pull bootstrap).
+            void runBidirectionalSync(queryClient);
 
             navigate('/', { replace: true });
         } catch (err) {
@@ -127,11 +148,14 @@ export function LoginPage() {
                 <Card>
                     <CardHeader>
                         <CardTitle className="text-xl">
-                            Connect Workspace
+                            {isReauth
+                                ? 'Re-authenticate Session'
+                                : 'Connect Workspace'}
                         </CardTitle>
                         <CardDescription>
-                            Sign in with your Folix server credentials to sync
-                            front-desk schedules, records, and payments.
+                            {isReauth
+                                ? `Your session expired. Sign in again to resume syncing${pendingCount > 0 ? ` (${pendingCount} unsynced local change${pendingCount === 1 ? '' : 's'} preserved safely)` : ''}.`
+                                : 'Sign in with your Folix server credentials to sync front-desk schedules, records, and payments.'}
                         </CardDescription>
                     </CardHeader>
                     <CardContent>
@@ -197,10 +221,23 @@ export function LoginPage() {
                                 {submitting && (
                                     <Loader2 className="size-4 animate-spin" />
                                 )}
-                                Sign In &amp; Connect
+                                {isReauth
+                                    ? 'Sign In & Resume Sync'
+                                    : 'Sign In & Connect'}
                             </Button>
 
-                            {import.meta.env.DEV && (
+                            {isReauth && (
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    className="w-full"
+                                    onClick={() => navigate('/')}
+                                >
+                                    Back to Offline Workspace
+                                </Button>
+                            )}
+
+                            {import.meta.env.DEV && !isReauth && (
                                 <Button
                                     type="button"
                                     variant="outline"

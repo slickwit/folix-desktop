@@ -1,9 +1,10 @@
 import { create } from 'zustand';
 
-import { triggerSyncStub } from '@/lib/api-client';
+import { logoutSanctum } from '@/lib/api-client';
 import {
     clearAuthSession,
     getAppBootstrapState,
+    getAuthToken,
     saveAuthSession,
     setApiBaseUrl,
 } from '@/lib/tauri-db';
@@ -27,6 +28,7 @@ function parseUserProfile(json: string | null): CachedUserProfile | null {
 type SyncStoreState = {
     isOnline: boolean;
     isSyncing: boolean;
+    authExpired: boolean;
     bootstrapLoaded: boolean;
     bootstrapError: string | null;
     deviceId: string;
@@ -38,20 +40,25 @@ type SyncStoreState = {
     pendingCount: number;
     failedCount: number;
     conflictCount: number;
+    lastSyncError: string | null;
     syncStatusMessage: string | null;
 
     setOnline: (online: boolean) => void;
+    setSyncing: (syncing: boolean) => void;
+    setAuthExpired: (expired: boolean) => void;
+    setLastSyncError: (error: string | null) => void;
+    setSyncStatusMessage: (message: string | null) => void;
     hydrateFromBootstrap: (state: AppBootstrapState) => void;
     refreshBootstrap: () => Promise<void>;
     saveSession: (input: AuthSessionInput) => Promise<void>;
     signOut: () => Promise<void>;
     updateApiBaseUrl: (url: string) => Promise<string>;
-    triggerManualSync: () => Promise<void>;
 };
 
 export const useSyncStore = create<SyncStoreState>((set, get) => ({
     isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
     isSyncing: false,
+    authExpired: false,
     bootstrapLoaded: false,
     bootstrapError: null,
     deviceId: '',
@@ -65,9 +72,14 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     pendingCount: 0,
     failedCount: 0,
     conflictCount: 0,
+    lastSyncError: null,
     syncStatusMessage: null,
 
     setOnline: (online) => set({ isOnline: online }),
+    setSyncing: (syncing) => set({ isSyncing: syncing }),
+    setAuthExpired: (expired) => set({ authExpired: expired }),
+    setLastSyncError: (error) => set({ lastSyncError: error }),
+    setSyncStatusMessage: (message) => set({ syncStatusMessage: message }),
 
     hydrateFromBootstrap: (state) =>
         set({
@@ -102,33 +114,34 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     saveSession: async (input) => {
         const state = await saveAuthSession(input);
         get().hydrateFromBootstrap(state);
+        set({ authExpired: false, lastSyncError: null });
     },
 
     signOut: async () => {
+        const { isOnline, apiBaseUrl } = get();
+        if (isOnline) {
+            try {
+                const token = await getAuthToken();
+                if (token && token !== 'dev-local-token') {
+                    await logoutSanctum({ apiBaseUrl, token });
+                }
+            } catch {
+                // Best-effort remote logout; always clear local session cleanly.
+            }
+        }
+
         const state = await clearAuthSession();
         get().hydrateFromBootstrap(state);
-        set({ syncStatusMessage: null });
+        set({
+            authExpired: false,
+            lastSyncError: null,
+            syncStatusMessage: null,
+        });
     },
 
     updateApiBaseUrl: async (url) => {
         const normalized = await setApiBaseUrl(url);
         set({ apiBaseUrl: normalized });
         return normalized;
-    },
-
-    triggerManualSync: async () => {
-        const { isOnline, isSyncing, apiBaseUrl } = get();
-        if (!isOnline || isSyncing) {
-            return;
-        }
-
-        set({ isSyncing: true, syncStatusMessage: null });
-        try {
-            const result = await triggerSyncStub(apiBaseUrl);
-            await get().refreshBootstrap();
-            set({ syncStatusMessage: result.message });
-        } finally {
-            set({ isSyncing: false });
-        }
     },
 }));

@@ -3,12 +3,28 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 
 import type {
     AppBootstrapState,
+    AppointmentFilterInput,
+    AppointmentRecord,
     AuthSessionInput,
+    BootstrapPayload,
+    ClientDetail,
+    ClientRecord,
+    CreateAppointmentInput,
+    CreateClientInput,
+    CreatePaymentInput,
+    CreateServiceRecordInput,
     EnqueueOutboxInput,
     OutboxItem,
+    PaymentRow,
+    ServiceRecordRow,
+    SyncOperationResult,
+    UpdateAppointmentStatusInput,
+    UpdateClientInput,
+    WorkspaceSnapshot,
 } from '@/types/folix';
 
 const BROWSER_META_KEY = 'folix-desktop-browser-meta';
+const BROWSER_TOKEN_KEY = 'folix-desktop-browser-token';
 const BROWSER_OUTBOX_KEY = 'folix-desktop-browser-outbox';
 
 export function isTauriRuntime(): boolean {
@@ -99,12 +115,24 @@ function buildBrowserBootstrap(
     };
 }
 
+// ---------------------------------------------------------------------------
+// Auth & Bootstrap Meta
+// ---------------------------------------------------------------------------
+
 export async function getAppBootstrapState(): Promise<AppBootstrapState> {
     if (isTauriRuntime()) {
         return invoke<AppBootstrapState>('get_app_bootstrap_state');
     }
 
     return buildBrowserBootstrap(readBrowserMeta(), readBrowserOutbox());
+}
+
+export async function getAuthToken(): Promise<string | null> {
+    if (isTauriRuntime()) {
+        return invoke<string | null>('get_auth_token');
+    }
+
+    return window.localStorage.getItem(BROWSER_TOKEN_KEY);
 }
 
 export async function setApiBaseUrl(url: string): Promise<string> {
@@ -135,6 +163,7 @@ export async function saveAuthSession(
         throw new Error('Auth token cannot be empty.');
     }
 
+    window.localStorage.setItem(BROWSER_TOKEN_KEY, token);
     const meta = readBrowserMeta();
     if (input.apiBaseUrl) {
         meta.apiBaseUrl = input.apiBaseUrl.trim().replace(/\/+$/, '');
@@ -152,6 +181,7 @@ export async function clearAuthSession(): Promise<AppBootstrapState> {
         return invoke<AppBootstrapState>('clear_auth_session');
     }
 
+    window.localStorage.removeItem(BROWSER_TOKEN_KEY);
     const meta = readBrowserMeta();
     meta.activeOrgId = null;
     meta.userProfileJson = null;
@@ -160,6 +190,10 @@ export async function clearAuthSession(): Promise<AppBootstrapState> {
 
     return buildBrowserBootstrap(meta, readBrowserOutbox());
 }
+
+// ---------------------------------------------------------------------------
+// Outbox & Sync Reconciliation
+// ---------------------------------------------------------------------------
 
 export async function listOutboxItems(
     statusFilter?: string,
@@ -175,6 +209,16 @@ export async function listOutboxItems(
         return items;
     }
     return items.filter((item) => item.status === statusFilter);
+}
+
+export async function listPendingOutboxItems(): Promise<OutboxItem[]> {
+    if (isTauriRuntime()) {
+        return invoke<OutboxItem[]>('list_pending_outbox_items');
+    }
+
+    return readBrowserOutbox()
+        .filter((item) => item.status === 'pending')
+        .reverse();
 }
 
 export async function enqueueOutboxItem(
@@ -194,14 +238,240 @@ export async function enqueueOutboxItem(
         payloadJson: input.payloadJson.trim(),
         status: 'pending',
         retryCount: 0,
+        errorCode: null,
         lastError: null,
+        conflictPayloadJson: null,
         createdAt: now,
         updatedAt: now,
     };
 
-    const items = [item, ...readBrowserOutbox()];
-    writeBrowserOutbox(items);
+    writeBrowserOutbox([item, ...readBrowserOutbox()]);
     return item;
+}
+
+export async function applyBootstrapPayload(
+    payload: BootstrapPayload,
+): Promise<void> {
+    if (isTauriRuntime()) {
+        return invoke<void>('apply_bootstrap_payload', { payload });
+    }
+
+    const meta = readBrowserMeta();
+    meta.lastSyncedAt = payload.server_time;
+    writeBrowserMeta(meta);
+}
+
+export async function applySyncResults(
+    results: SyncOperationResult[],
+    serverTime?: string | null,
+): Promise<void> {
+    if (isTauriRuntime()) {
+        return invoke<void>('apply_sync_results', {
+            results,
+            serverTime: serverTime ?? null,
+        });
+    }
+
+    const items = readBrowserOutbox();
+    const byKey = new Map(results.map((r) => [r.idempotency_key, r]));
+    const next = items.filter((item) => {
+        const res = byKey.get(item.idempotencyKey);
+        return !res || res.status !== 'applied';
+    });
+    writeBrowserOutbox(next);
+}
+
+export async function markOutboxItemsFailed(
+    idempotencyKeys: string[],
+    errorMessage: string,
+): Promise<void> {
+    if (isTauriRuntime()) {
+        return invoke<void>('mark_outbox_items_failed', {
+            idempotencyKeys,
+            errorMessage,
+        });
+    }
+
+    const set = new Set(idempotencyKeys);
+    const items = readBrowserOutbox().map((item) =>
+        set.has(item.idempotencyKey)
+            ? {
+                  ...item,
+                  status: 'failed',
+                  retryCount: item.retryCount + 1,
+                  errorCode: 'network_error',
+                  lastError: errorMessage,
+              }
+            : item,
+    );
+    writeBrowserOutbox(items);
+}
+
+export async function retryOutboxItem(outboxId: string): Promise<void> {
+    if (isTauriRuntime()) {
+        return invoke<void>('retry_outbox_item', { outboxId });
+    }
+
+    const items = readBrowserOutbox().map((item) =>
+        item.id === outboxId
+            ? { ...item, status: 'pending', errorCode: null, lastError: null }
+            : item,
+    );
+    writeBrowserOutbox(items);
+}
+
+export async function retryAllFailedOutbox(): Promise<number> {
+    if (isTauriRuntime()) {
+        return invoke<number>('retry_all_failed_outbox');
+    }
+
+    let count = 0;
+    const items = readBrowserOutbox().map((item) => {
+        if (item.status === 'failed') {
+            count += 1;
+            return {
+                ...item,
+                status: 'pending',
+                errorCode: null,
+                lastError: null,
+            };
+        }
+        return item;
+    });
+    writeBrowserOutbox(items);
+    return count;
+}
+
+export async function discardConflictItem(outboxId: string): Promise<void> {
+    if (isTauriRuntime()) {
+        return invoke<void>('discard_conflict_item', { outboxId });
+    }
+
+    writeBrowserOutbox(
+        readBrowserOutbox().filter((item) => item.id !== outboxId),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Local Front-Desk Reads & Atomic Mutations
+// ---------------------------------------------------------------------------
+
+export async function getWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
+    if (isTauriRuntime()) {
+        return invoke<WorkspaceSnapshot>('get_workspace_snapshot');
+    }
+    return { organization: null, providers: [], services: [] };
+}
+
+export async function listAppointments(
+    filter?: AppointmentFilterInput,
+): Promise<AppointmentRecord[]> {
+    if (isTauriRuntime()) {
+        return invoke<AppointmentRecord[]>('list_appointments', {
+            filter: filter ?? null,
+        });
+    }
+    return [];
+}
+
+export async function listClients(search?: string): Promise<ClientRecord[]> {
+    if (isTauriRuntime()) {
+        return invoke<ClientRecord[]>('list_clients', {
+            search: search ?? null,
+        });
+    }
+    return [];
+}
+
+export async function getClientDetail(clientId: string): Promise<ClientDetail> {
+    if (isTauriRuntime()) {
+        return invoke<ClientDetail>('get_client_detail', { clientId });
+    }
+    throw new Error('Client detail requires the Tauri desktop runtime.');
+}
+
+export async function listServiceRecords(
+    search?: string,
+    clientId?: string,
+): Promise<ServiceRecordRow[]> {
+    if (isTauriRuntime()) {
+        return invoke<ServiceRecordRow[]>('list_service_records', {
+            search: search ?? null,
+            clientId: clientId ?? null,
+        });
+    }
+    return [];
+}
+
+export async function listPayments(
+    search?: string,
+    clientId?: string,
+): Promise<PaymentRow[]> {
+    if (isTauriRuntime()) {
+        return invoke<PaymentRow[]>('list_payments', {
+            search: search ?? null,
+            clientId: clientId ?? null,
+        });
+    }
+    return [];
+}
+
+export async function createClientLocal(
+    input: CreateClientInput,
+): Promise<ClientRecord> {
+    if (isTauriRuntime()) {
+        return invoke<ClientRecord>('create_client_local', { input });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function updateClientLocal(
+    input: UpdateClientInput,
+): Promise<ClientRecord> {
+    if (isTauriRuntime()) {
+        return invoke<ClientRecord>('update_client_local', { input });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function createAppointmentLocal(
+    input: CreateAppointmentInput,
+): Promise<AppointmentRecord> {
+    if (isTauriRuntime()) {
+        return invoke<AppointmentRecord>('create_appointment_local', { input });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function updateAppointmentStatusLocal(
+    input: UpdateAppointmentStatusInput,
+): Promise<AppointmentRecord> {
+    if (isTauriRuntime()) {
+        return invoke<AppointmentRecord>('update_appointment_status_local', {
+            input,
+        });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function createServiceRecordLocal(
+    input: CreateServiceRecordInput,
+): Promise<ServiceRecordRow> {
+    if (isTauriRuntime()) {
+        return invoke<ServiceRecordRow>('create_service_record_local', {
+            input,
+        });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function createPaymentLocal(
+    input: CreatePaymentInput,
+): Promise<PaymentRow> {
+    if (isTauriRuntime()) {
+        return invoke<PaymentRow>('create_payment_local', { input });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
