@@ -8,7 +8,7 @@
         "build": "tsc && vite build",
         "preview": "vite preview",
         "tauri": "tauri",
-        "check": "tsc --noEmit && pnpm run lint",
+        "check": "tsc --noEmit && pnpm run lint && pnpm run format:check",
         "lint": "eslint .",
         "lint:fix": "eslint --fix .",
         "format": "prettier --write .",
