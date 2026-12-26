@@ -7,16 +7,20 @@ import {
     ClipboardList,
     CreditCard,
     ExternalLink,
+    Keyboard,
+    Loader2,
     LogOut,
     Monitor,
     Moon,
     RefreshCw,
+    Search,
+    Settings2,
     Sun,
     Users,
     Wifi,
     WifiOff,
 } from 'lucide-react';
-import { useState, type ComponentType } from 'react';
+import { useCallback, useEffect, useState, type ComponentType } from 'react';
 import {
     Link,
     NavLink,
@@ -26,6 +30,8 @@ import {
 } from 'react-router-dom';
 
 import { AppLogo } from '@/components/app-logo';
+import { CommandPalette } from '@/components/command-palette';
+import { ShortcutsDialog } from '@/components/shortcuts-dialog';
 import { useTheme } from '@/components/theme-provider';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -43,6 +49,7 @@ import { runBidirectionalSync } from '@/lib/sync-engine';
 import { openExternalUrl } from '@/lib/tauri-db';
 import { cn } from '@/lib/utils';
 import { useSyncStore } from '@/stores/sync-store';
+import { toast } from '@/stores/toast-store';
 
 type NavItem = {
     to: string;
@@ -52,9 +59,27 @@ type NavItem = {
     end?: boolean;
 };
 
+function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) {
+        return false;
+    }
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        return true;
+    }
+    return (
+        target.isContentEditable ||
+        Boolean(target.closest('[contenteditable="true"]'))
+    );
+}
+
 export function FrontDeskShell() {
     const [collapsed, setCollapsed] = useState(false);
     const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
+    const [paletteOpen, setPaletteOpen] = useState(false);
+    const [shortcutsOpen, setShortcutsOpen] = useState(false);
+    const [blockingSync, setBlockingSync] = useState(false);
+
     const location = useLocation();
     const navigate = useNavigate();
     const queryClient = useQueryClient();
@@ -73,6 +98,96 @@ export function FrontDeskShell() {
         syncStatusMessage,
         signOut,
     } = useSyncStore();
+
+    const triggerBlockingSync = useCallback(async () => {
+        if (!isOnline) {
+            toast.warning(
+                'You are offline',
+                'Changes stay saved on this computer and will sync automatically when online.',
+            );
+            return;
+        }
+        if (authExpired) {
+            navigate('/login?reauth=1');
+            return;
+        }
+        setBlockingSync(true);
+        try {
+            const outcome = await runBidirectionalSync(queryClient);
+            if (outcome.status === 'synced') {
+                toast.success(outcome.message ?? 'Workspace synced');
+            } else if (outcome.status === 'error') {
+                toast.error('Sync failed', outcome.message);
+            }
+        } finally {
+            setBlockingSync(false);
+        }
+    }, [isOnline, authExpired, navigate, queryClient]);
+
+    // Global Front-Desk keyboard shortcuts (paused in inputs and during blocking sync).
+    useEffect(() => {
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (blockingSync) {
+                return;
+            }
+
+            const mod = event.ctrlKey || event.metaKey;
+
+            // Command Palette works even while focused inside non-editable areas (and overrides browser find-in-address-bar).
+            if (mod && !event.shiftKey && event.key.toLowerCase() === 'k') {
+                event.preventDefault();
+                setPaletteOpen((prev) => !prev);
+                return;
+            }
+
+            if (isEditableTarget(event.target)) {
+                return;
+            }
+
+            if (event.altKey && !mod) {
+                const routes: Record<string, string> = {
+                    '1': '/',
+                    '2': '/clients',
+                    '3': '/records',
+                    '4': '/payments',
+                    '5': '/sync',
+                };
+                const targetRoute = routes[event.key];
+                if (targetRoute) {
+                    event.preventDefault();
+                    navigate(targetRoute);
+                    return;
+                }
+            }
+
+            if (mod && event.shiftKey) {
+                const key = event.key.toLowerCase();
+                if (key === 'n') {
+                    event.preventDefault();
+                    navigate('/?newAppointment=1');
+                    return;
+                }
+                if (key === 'p') {
+                    event.preventDefault();
+                    navigate('/payments?newPayment=1');
+                    return;
+                }
+                if (key === 's') {
+                    event.preventDefault();
+                    void triggerBlockingSync();
+                    return;
+                }
+            }
+
+            if (!mod && !event.altKey && event.key === '?') {
+                event.preventDefault();
+                setShortcutsOpen((prev) => !prev);
+            }
+        };
+
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [blockingSync, navigate, triggerBlockingSync]);
 
     const navItems: NavItem[] = [
         {
@@ -103,12 +218,15 @@ export function FrontDeskShell() {
         {
             to: '/sync',
             label: 'Sync Queue',
-            title: 'Local SQLite & Sync Queue',
+            title: 'Sync Queue & Offline Status',
             icon: RefreshCw,
         },
     ];
 
     const pageTitle = (() => {
+        if (location.pathname.startsWith('/device')) {
+            return 'Device & Hardware';
+        }
         const exact = navItems.find((item) => item.to === location.pathname);
         if (exact) {
             return exact.title;
@@ -268,6 +386,43 @@ export function FrontDeskShell() {
                 <Separator className="bg-sidebar-border" />
 
                 <div className="flex flex-col gap-1 p-2.5">
+                    <NavLink
+                        to="/device"
+                        title={collapsed ? 'Device & Hardware' : undefined}
+                        className={({ isActive }) =>
+                            cn(
+                                'flex h-8 items-center gap-2.5 rounded-md px-2.5 text-xs font-medium transition-colors',
+                                collapsed && 'justify-center px-0',
+                                isActive
+                                    ? 'bg-sidebar-accent text-sidebar-accent-foreground'
+                                    : 'text-sidebar-foreground hover:bg-muted/80 hover:text-foreground',
+                            )
+                        }
+                    >
+                        <Settings2 className="size-4 shrink-0" />
+                        {!collapsed && (
+                            <span className="truncate">
+                                Device &amp; Hardware
+                            </span>
+                        )}
+                    </NavLink>
+
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size={collapsed ? 'icon-sm' : 'sm'}
+                        onClick={() => setShortcutsOpen(true)}
+                        className={cn(
+                            collapsed
+                                ? 'mx-auto'
+                                : 'w-full justify-start gap-2.5 px-2.5 text-sidebar-foreground hover:text-foreground',
+                        )}
+                        title="Keyboard Shortcuts (?)"
+                    >
+                        <Keyboard className="size-4 shrink-0" />
+                        {!collapsed && <span>Shortcuts</span>}
+                    </Button>
+
                     <Button
                         type="button"
                         variant="ghost"
@@ -344,7 +499,7 @@ export function FrontDeskShell() {
                         {syncStatusMessage && (
                             <Badge
                                 variant="tag"
-                                className="hidden max-w-xs truncate lg:inline-flex"
+                                className="hidden max-w-xs truncate xl:inline-flex"
                             >
                                 {syncStatusMessage}
                             </Badge>
@@ -352,6 +507,20 @@ export function FrontDeskShell() {
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="hidden text-muted-foreground md:inline-flex"
+                            onClick={() => setPaletteOpen(true)}
+                        >
+                            <Search className="size-3.5" />
+                            <span>Search...</span>
+                            <kbd className="ml-1 rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px]">
+                                Ctrl+K
+                            </kbd>
+                        </Button>
+
                         <Badge
                             variant={isOnline ? 'success' : 'danger'}
                             className="gap-1.5"
@@ -367,7 +536,7 @@ export function FrontDeskShell() {
                         <Link
                             to="/sync"
                             className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                            title="Inspect local Sync Queue"
+                            title="Inspect Sync Queue"
                         >
                             <Badge variant={syncBadge.variant}>
                                 {syncBadge.label}
@@ -379,9 +548,7 @@ export function FrontDeskShell() {
                             variant="outline"
                             size="sm"
                             disabled={!isOnline || isSyncing || authExpired}
-                            onClick={() =>
-                                void runBidirectionalSync(queryClient)
-                            }
+                            onClick={() => void triggerBlockingSync()}
                         >
                             <RefreshCw
                                 className={cn(
@@ -400,7 +567,7 @@ export function FrontDeskShell() {
                             <AlertTriangle className="size-4 shrink-0" />
                             <span>
                                 Session expired — sign in again to resume
-                                syncing. Your unsynced local changes are safe.
+                                syncing. Your unsynced changes are safe.
                             </span>
                         </div>
                         <Button asChild size="xs" variant="outline">
@@ -416,21 +583,53 @@ export function FrontDeskShell() {
                 </main>
             </div>
 
+            <CommandPalette
+                open={paletteOpen}
+                onOpenChange={setPaletteOpen}
+                onOpenShortcuts={() => setShortcutsOpen(true)}
+                onTriggerBlockingSync={() => void triggerBlockingSync()}
+            />
+
+            <ShortcutsDialog
+                open={shortcutsOpen}
+                onOpenChange={setShortcutsOpen}
+            />
+
+            <Dialog open={blockingSync}>
+                <DialogContent
+                    showCloseButton={false}
+                    className="sm:max-w-sm"
+                    onEscapeKeyDown={(e) => e.preventDefault()}
+                    onInteractOutside={(e) => e.preventDefault()}
+                >
+                    <DialogHeader>
+                        <DialogTitle className="flex items-center gap-2.5">
+                            <Loader2 className="size-5 animate-spin text-primary" />
+                            Syncing Workspace...
+                        </DialogTitle>
+                        <DialogDescription>
+                            Sending pending changes and fetching the latest
+                            updates. Please wait a moment.
+                        </DialogDescription>
+                    </DialogHeader>
+                </DialogContent>
+            </Dialog>
+
             <Dialog
                 open={signOutConfirmOpen}
                 onOpenChange={setSignOutConfirmOpen}
             >
                 <DialogContent className="sm:max-w-md">
                     <DialogHeader>
-                        <DialogTitle>Unsynced Local Changes</DialogTitle>
+                        <DialogTitle>Unsynced Changes</DialogTitle>
                         <DialogDescription>
                             You have {totalQueuedIssues} queued item
-                            {totalQueuedIssues === 1 ? '' : 's'} in the local
-                            outbox ({pendingCount} pending, {failedCount}{' '}
-                            failed, {conflictCount} conflict
+                            {totalQueuedIssues === 1 ? '' : 's'} waiting to sync
+                            ({pendingCount} pending, {failedCount} failed,{' '}
+                            {conflictCount} conflict
                             {conflictCount === 1 ? '' : 's'}). Your local data
-                            will stay in SQLite, but background sync will pause
-                            until you sign back in.
+                            stays saved on this computer, but background sync
+                            will pause until you sign back in.
                         </DialogDescription>
                     </DialogHeader>
                     <DialogFooter>
