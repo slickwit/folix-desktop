@@ -1,6 +1,8 @@
 pub mod migrations;
 pub mod models;
+pub mod mutations;
 pub mod queries;
+pub mod reconcile;
 
 use rusqlite::Connection;
 use std::path::Path;

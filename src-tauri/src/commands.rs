@@ -1,7 +1,13 @@
 use tauri::State;
 
-use crate::db::models::{AppBootstrapState, AuthSessionInput, EnqueueOutboxInput, OutboxItem};
-use crate::db::{queries, DbState};
+use crate::db::models::{
+    AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput,
+    BootstrapPayload, ClientDetail, ClientRecord, CreateAppointmentInput, CreateClientInput,
+    CreatePaymentInput, CreateServiceRecordInput, EnqueueOutboxInput, OutboxItem, PaymentRow,
+    ServiceRecordRow, SyncOperationResult, UpdateAppointmentStatusInput, UpdateClientInput,
+    WorkspaceSnapshot,
+};
+use crate::db::{mutations, queries, reconcile, DbState};
 
 fn lock_db<'a>(
     state: &'a State<'_, DbState>,
@@ -16,6 +22,12 @@ fn lock_db<'a>(
 pub fn get_app_bootstrap_state(state: State<'_, DbState>) -> Result<AppBootstrapState, String> {
     let conn = lock_db(&state)?;
     queries::get_bootstrap_state(&conn)
+}
+
+#[tauri::command]
+pub fn get_auth_token(state: State<'_, DbState>) -> Result<Option<String>, String> {
+    let conn = lock_db(&state)?;
+    queries::get_auth_token(&conn)
 }
 
 #[tauri::command]
@@ -49,10 +61,182 @@ pub fn list_outbox_items(
 }
 
 #[tauri::command]
+pub fn list_pending_outbox_items(state: State<'_, DbState>) -> Result<Vec<OutboxItem>, String> {
+    let conn = lock_db(&state)?;
+    queries::list_pending_outbox_chronological(&conn)
+}
+
+#[tauri::command]
 pub fn enqueue_outbox_item(
     state: State<'_, DbState>,
     input: EnqueueOutboxInput,
 ) -> Result<OutboxItem, String> {
     let mut conn = lock_db(&state)?;
     queries::enqueue_outbox_item(&mut conn, input)
+}
+
+// ---------------------------------------------------------------------------
+// Local Front-Desk Reads
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_workspace_snapshot(state: State<'_, DbState>) -> Result<WorkspaceSnapshot, String> {
+    let conn = lock_db(&state)?;
+    queries::get_workspace_snapshot(&conn)
+}
+
+#[tauri::command]
+pub fn list_appointments(
+    state: State<'_, DbState>,
+    filter: Option<AppointmentFilterInput>,
+) -> Result<Vec<AppointmentRecord>, String> {
+    let conn = lock_db(&state)?;
+    queries::list_appointments(&conn, filter)
+}
+
+#[tauri::command]
+pub fn list_clients(
+    state: State<'_, DbState>,
+    search: Option<String>,
+) -> Result<Vec<ClientRecord>, String> {
+    let conn = lock_db(&state)?;
+    queries::list_clients(&conn, search.as_deref())
+}
+
+#[tauri::command]
+pub fn get_client_detail(
+    state: State<'_, DbState>,
+    client_id: String,
+) -> Result<ClientDetail, String> {
+    let conn = lock_db(&state)?;
+    queries::get_client_detail(&conn, &client_id)
+}
+
+#[tauri::command]
+pub fn list_service_records(
+    state: State<'_, DbState>,
+    search: Option<String>,
+    client_id: Option<String>,
+) -> Result<Vec<ServiceRecordRow>, String> {
+    let conn = lock_db(&state)?;
+    queries::list_service_records(&conn, search.as_deref(), client_id.as_deref())
+}
+
+#[tauri::command]
+pub fn list_payments(
+    state: State<'_, DbState>,
+    search: Option<String>,
+    client_id: Option<String>,
+) -> Result<Vec<PaymentRow>, String> {
+    let conn = lock_db(&state)?;
+    queries::list_payments(&conn, search.as_deref(), client_id.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Local-First Mutations
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn create_client_local(
+    state: State<'_, DbState>,
+    input: CreateClientInput,
+) -> Result<ClientRecord, String> {
+    let mut conn = lock_db(&state)?;
+    mutations::create_client_local(&mut conn, input)
+}
+
+#[tauri::command]
+pub fn update_client_local(
+    state: State<'_, DbState>,
+    input: UpdateClientInput,
+) -> Result<ClientRecord, String> {
+    let mut conn = lock_db(&state)?;
+    mutations::update_client_local(&mut conn, input)
+}
+
+#[tauri::command]
+pub fn create_appointment_local(
+    state: State<'_, DbState>,
+    input: CreateAppointmentInput,
+) -> Result<AppointmentRecord, String> {
+    let mut conn = lock_db(&state)?;
+    mutations::create_appointment_local(&mut conn, input)
+}
+
+#[tauri::command]
+pub fn update_appointment_status_local(
+    state: State<'_, DbState>,
+    input: UpdateAppointmentStatusInput,
+) -> Result<AppointmentRecord, String> {
+    let mut conn = lock_db(&state)?;
+    mutations::update_appointment_status_local(&mut conn, input)
+}
+
+#[tauri::command]
+pub fn create_service_record_local(
+    state: State<'_, DbState>,
+    input: CreateServiceRecordInput,
+) -> Result<ServiceRecordRow, String> {
+    let mut conn = lock_db(&state)?;
+    mutations::create_service_record_local(&mut conn, input)
+}
+
+#[tauri::command]
+pub fn create_payment_local(
+    state: State<'_, DbState>,
+    input: CreatePaymentInput,
+) -> Result<PaymentRow, String> {
+    let mut conn = lock_db(&state)?;
+    mutations::create_payment_local(&mut conn, input)
+}
+
+// ---------------------------------------------------------------------------
+// Sync Reconciliation & Outbox Maintenance
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn apply_bootstrap_payload(
+    state: State<'_, DbState>,
+    payload: BootstrapPayload,
+) -> Result<(), String> {
+    let mut conn = lock_db(&state)?;
+    reconcile::apply_bootstrap_payload(&mut conn, payload)
+}
+
+#[tauri::command]
+pub fn apply_sync_results(
+    state: State<'_, DbState>,
+    results: Vec<SyncOperationResult>,
+    server_time: Option<String>,
+) -> Result<(), String> {
+    let mut conn = lock_db(&state)?;
+    reconcile::apply_sync_results(&mut conn, results, server_time)
+}
+
+#[tauri::command]
+pub fn mark_outbox_items_failed(
+    state: State<'_, DbState>,
+    idempotency_keys: Vec<String>,
+    error_message: String,
+) -> Result<(), String> {
+    let mut conn = lock_db(&state)?;
+    reconcile::mark_outbox_items_failed(&mut conn, idempotency_keys, error_message)
+}
+
+#[tauri::command]
+pub fn retry_outbox_item(state: State<'_, DbState>, outbox_id: String) -> Result<(), String> {
+    let conn = lock_db(&state)?;
+    reconcile::retry_outbox_item(&conn, &outbox_id)
+}
+
+#[tauri::command]
+pub fn retry_all_failed_outbox(state: State<'_, DbState>) -> Result<usize, String> {
+    let conn = lock_db(&state)?;
+    reconcile::retry_all_failed_outbox(&conn)
+}
+
+#[tauri::command]
+pub fn discard_conflict_item(state: State<'_, DbState>, outbox_id: String) -> Result<(), String> {
+    let mut conn = lock_db(&state)?;
+    reconcile::discard_conflict_item(&mut conn, &outbox_id)
 }

@@ -2,7 +2,11 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-use super::models::{AppBootstrapState, AuthSessionInput, EnqueueOutboxInput, OutboxItem};
+use super::models::{
+    AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput, ClientDetail,
+    ClientRecord, EnqueueOutboxInput, OrganizationRecord, OutboxItem, PaymentRow, ProviderRecord,
+    ServiceCatalogRecord, ServiceRecordRow, WorkspaceSnapshot,
+};
 
 pub const META_DEVICE_ID: &str = "device_id";
 pub const META_API_BASE_URL: &str = "api_base_url";
@@ -48,16 +52,18 @@ fn delete_meta(conn: &Connection, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Encapsulated auth token persistence. Swap these three helpers for OS
-/// keychain storage (e.g. `keyring`) in a later hardening phase.
+/// Encapsulated auth token persistence. Swap these helpers for OS keychain
+/// storage (e.g. `keyring`) in a later hardening phase.
 fn save_auth_token(conn: &Connection, token: &str) -> Result<(), String> {
     set_meta(conn, META_AUTH_TOKEN, token)
 }
 
+pub fn get_auth_token(conn: &Connection) -> Result<Option<String>, String> {
+    Ok(get_meta(conn, META_AUTH_TOKEN)?.filter(|value| !value.trim().is_empty()))
+}
+
 fn has_auth_token(conn: &Connection) -> Result<bool, String> {
-    Ok(get_meta(conn, META_AUTH_TOKEN)?
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false))
+    Ok(get_auth_token(conn)?.is_some())
 }
 
 fn clear_auth_token(conn: &Connection) -> Result<(), String> {
@@ -187,6 +193,24 @@ pub fn clear_auth_session(conn: &mut Connection) -> Result<AppBootstrapState, St
     get_bootstrap_state(conn)
 }
 
+fn map_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxItem> {
+    Ok(OutboxItem {
+        id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        entity_type: row.get(2)?,
+        entity_id: row.get(3)?,
+        action: row.get(4)?,
+        payload_json: row.get(5)?,
+        status: row.get(6)?,
+        retry_count: row.get(7)?,
+        error_code: row.get(8)?,
+        last_error: row.get(9)?,
+        conflict_payload_json: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
 pub fn list_outbox_items(
     conn: &Connection,
     status_filter: Option<&str>,
@@ -195,27 +219,12 @@ pub fn list_outbox_items(
         .map(str::trim)
         .filter(|value| !value.is_empty() && *value != "all");
 
-    let map_row = |row: &rusqlite::Row<'_>| {
-        Ok(OutboxItem {
-            id: row.get(0)?,
-            idempotency_key: row.get(1)?,
-            entity_type: row.get(2)?,
-            entity_id: row.get(3)?,
-            action: row.get(4)?,
-            payload_json: row.get(5)?,
-            status: row.get(6)?,
-            retry_count: row.get(7)?,
-            last_error: row.get(8)?,
-            created_at: row.get(9)?,
-            updated_at: row.get(10)?,
-        })
-    };
-
     if let Some(status) = clean_filter {
         let mut stmt = conn
             .prepare(
                 "SELECT id, idempotency_key, entity_type, entity_id, action,
-                        payload_json, status, retry_count, last_error, created_at, updated_at
+                        payload_json, status, retry_count, error_code, last_error,
+                        conflict_payload_json, created_at, updated_at
                  FROM sync_outbox
                  WHERE status = ?1
                  ORDER BY created_at DESC",
@@ -223,7 +232,7 @@ pub fn list_outbox_items(
             .map_err(|err| format!("Failed preparing filtered outbox query: {err}"))?;
 
         let rows = stmt
-            .query_map(params![status], map_row)
+            .query_map(params![status], map_outbox_row)
             .map_err(|err| format!("Failed querying filtered outbox items: {err}"))?;
 
         return rows
@@ -234,18 +243,39 @@ pub fn list_outbox_items(
     let mut stmt = conn
         .prepare(
             "SELECT id, idempotency_key, entity_type, entity_id, action,
-                    payload_json, status, retry_count, last_error, created_at, updated_at
+                    payload_json, status, retry_count, error_code, last_error,
+                    conflict_payload_json, created_at, updated_at
              FROM sync_outbox
              ORDER BY created_at DESC",
         )
         .map_err(|err| format!("Failed preparing outbox query: {err}"))?;
 
     let rows = stmt
-        .query_map([], map_row)
+        .query_map([], map_outbox_row)
         .map_err(|err| format!("Failed querying outbox items: {err}"))?;
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("Failed reading outbox row: {err}"))
+}
+
+pub fn list_pending_outbox_chronological(conn: &Connection) -> Result<Vec<OutboxItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, idempotency_key, entity_type, entity_id, action,
+                    payload_json, status, retry_count, error_code, last_error,
+                    conflict_payload_json, created_at, updated_at
+             FROM sync_outbox
+             WHERE status = 'pending'
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|err| format!("Failed preparing pending outbox query: {err}"))?;
+
+    let rows = stmt
+        .query_map([], map_outbox_row)
+        .map_err(|err| format!("Failed querying pending outbox items: {err}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading pending outbox row: {err}"))
 }
 
 pub fn enqueue_outbox_item(
@@ -278,8 +308,9 @@ pub fn enqueue_outbox_item(
     tx.execute(
         "INSERT INTO sync_outbox (
             id, idempotency_key, entity_type, entity_id, action,
-            payload_json, status, retry_count, last_error, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, NULL, ?7, ?7)",
+            payload_json, status, retry_count, error_code, last_error,
+            conflict_payload_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, NULL, NULL, NULL, ?7, ?7)",
         params![
             id,
             idempotency_key,
@@ -304,9 +335,439 @@ pub fn enqueue_outbox_item(
         payload_json: payload_json.to_string(),
         status: "pending".to_string(),
         retry_count: 0,
+        error_code: None,
         last_error: None,
+        conflict_payload_json: None,
         created_at: now.clone(),
         updated_at: now,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local Front-Desk Read Queries
+// ---------------------------------------------------------------------------
+
+pub fn get_workspace_snapshot(conn: &Connection) -> Result<WorkspaceSnapshot, String> {
+    let organization = conn
+        .query_row(
+            "SELECT id, name, slogan, address, contact_email, phone, timezone,
+                    default_currency, tax_status, terminology_json,
+                    enabled_modules_json, payment_methods_json, updated_at
+             FROM organization_cache
+             LIMIT 1",
+            [],
+            |row| {
+                Ok(OrganizationRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    slogan: row.get(2)?,
+                    address: row.get(3)?,
+                    contact_email: row.get(4)?,
+                    phone: row.get(5)?,
+                    timezone: row.get(6)?,
+                    default_currency: row.get(7)?,
+                    tax_status: row.get(8)?,
+                    terminology_json: row.get(9)?,
+                    enabled_modules_json: row.get(10)?,
+                    payment_methods_json: row.get(11)?,
+                    updated_at: row.get(12)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| format!("Failed reading organization_cache: {err}"))?;
+
+    let mut provider_stmt = conn
+        .prepare(
+            "SELECT id, name, role, is_active, updated_at
+             FROM providers_cache
+             WHERE is_active = 1
+             ORDER BY name ASC",
+        )
+        .map_err(|err| format!("Failed preparing providers query: {err}"))?;
+
+    let providers = provider_stmt
+        .query_map([], |row| {
+            Ok(ProviderRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                role: row.get(2)?,
+                is_active: row.get::<_, i64>(3)? != 0,
+                updated_at: row.get(4)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying providers: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading provider row: {err}"))?;
+
+    let mut service_stmt = conn
+        .prepare(
+            "SELECT id, name, category, default_fee_centavos, default_summary,
+                    default_notes, default_followup_days, is_active, updated_at
+             FROM services_cache
+             WHERE is_active = 1
+             ORDER BY name ASC",
+        )
+        .map_err(|err| format!("Failed preparing services query: {err}"))?;
+
+    let services = service_stmt
+        .query_map([], |row| {
+            Ok(ServiceCatalogRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                category: row.get(2)?,
+                default_fee_centavos: row.get(3)?,
+                default_summary: row.get(4)?,
+                default_notes: row.get(5)?,
+                default_followup_days: row.get(6)?,
+                is_active: row.get::<_, i64>(7)? != 0,
+                updated_at: row.get(8)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying services: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading service row: {err}"))?;
+
+    Ok(WorkspaceSnapshot {
+        organization,
+        providers,
+        services,
+    })
+}
+
+pub fn list_appointments(
+    conn: &Connection,
+    filter: Option<AppointmentFilterInput>,
+) -> Result<Vec<AppointmentRecord>, String> {
+    let date_prefix = filter
+        .as_ref()
+        .and_then(|f| f.date_prefix.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}%"));
+    let status = filter
+        .as_ref()
+        .and_then(|f| f.status.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(ToOwned::to_owned);
+    let search = filter
+        .as_ref()
+        .and_then(|f| f.search.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.client_id, COALESCE(NULLIF(a.client_name, ''), c.full_name, ''),
+                    COALESCE(a.client_phone, c.phone), a.provider_id, p.name,
+                    a.service_id, s.name, a.service_record_id, a.title,
+                    a.scheduled_at, a.scheduled_end_at, a.status, a.appointment_type,
+                    a.notes, a.sync_state, a.updated_at
+             FROM appointments_cache a
+             LEFT JOIN clients_cache c ON c.id = a.client_id
+             LEFT JOIN providers_cache p ON p.id = a.provider_id
+             LEFT JOIN services_cache s ON s.id = a.service_id
+             WHERE (?1 IS NULL OR a.scheduled_at LIKE ?1)
+               AND (?2 IS NULL OR a.status = ?2)
+               AND (?3 IS NULL OR LOWER(COALESCE(NULLIF(a.client_name, ''), c.full_name, '')) LIKE ?3
+                    OR LOWER(COALESCE(a.client_phone, c.phone, '')) LIKE ?3
+                    OR LOWER(a.title) LIKE ?3)
+             ORDER BY a.scheduled_at ASC",
+        )
+        .map_err(|err| format!("Failed preparing appointments query: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![date_prefix, status, search], |row| {
+            Ok(AppointmentRecord {
+                id: row.get(0)?,
+                client_id: row.get(1)?,
+                client_name: row.get(2)?,
+                client_phone: row.get(3)?,
+                provider_id: row.get(4)?,
+                provider_name: row.get(5)?,
+                service_id: row.get(6)?,
+                service_name: row.get(7)?,
+                service_record_id: row.get(8)?,
+                title: row.get(9)?,
+                scheduled_at: row.get(10)?,
+                scheduled_end_at: row.get(11)?,
+                status: row.get(12)?,
+                appointment_type: row.get(13)?,
+                notes: row.get(14)?,
+                sync_state: row.get(15)?,
+                updated_at: row.get(16)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying appointments: {err}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading appointment row: {err}"))
+}
+
+pub fn list_clients(conn: &Connection, search: Option<&str>) -> Result<Vec<ClientRecord>, String> {
+    let like = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.full_name, c.phone, c.email, c.pinned_alert,
+                    c.metadata_json, c.sync_state, c.updated_at,
+                    COALESCE((
+                        SELECT SUM(CASE WHEN sr.net_payable_centavos > COALESCE(paid.total_paid, 0)
+                            THEN sr.net_payable_centavos - COALESCE(paid.total_paid, 0) ELSE 0 END)
+                        FROM service_records_cache sr
+                        LEFT JOIN (
+                            SELECT service_record_id, SUM(amount_centavos) AS total_paid
+                            FROM payments_cache
+                            WHERE status != 'voided'
+                            GROUP BY service_record_id
+                        ) paid ON paid.service_record_id = sr.id
+                        WHERE sr.client_id = c.id
+                    ), 0) AS balance_due,
+                    (SELECT COUNT(*) FROM service_records_cache sr WHERE sr.client_id = c.id) AS sr_count
+             FROM clients_cache c
+             WHERE (?1 IS NULL
+                    OR LOWER(c.full_name) LIKE ?1
+                    OR LOWER(COALESCE(c.phone, '')) LIKE ?1
+                    OR LOWER(COALESCE(c.email, '')) LIKE ?1)
+             ORDER BY c.full_name ASC",
+        )
+        .map_err(|err| format!("Failed preparing clients query: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![like], |row| {
+            Ok(ClientRecord {
+                id: row.get(0)?,
+                full_name: row.get(1)?,
+                phone: row.get(2)?,
+                email: row.get(3)?,
+                pinned_alert: row.get(4)?,
+                metadata_json: row.get(5)?,
+                sync_state: row.get(6)?,
+                updated_at: row.get(7)?,
+                balance_due_centavos: row.get(8)?,
+                service_records_count: row.get(9)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying clients: {err}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading client row: {err}"))
+}
+
+pub fn list_service_records(
+    conn: &Connection,
+    search: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<Vec<ServiceRecordRow>, String> {
+    let like = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+    let cid = client_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT sr.id, sr.client_id, COALESCE(c.full_name, ''), sr.appointment_id,
+                    sr.provider_id, p.name, sr.service_id, sr.service_name,
+                    sr.gross_fee_centavos, sr.vat_exempt_centavos, sr.discount_type,
+                    sr.discount_value, sr.discount_amount_centavos, sr.net_payable_centavos,
+                    sr.is_vat_exempt_applied, sr.osca_pwd_id, sr.discount_reason,
+                    sr.summary, sr.notes, sr.dental_data_json, sr.recorded_at,
+                    COALESCE(paid.total_paid, 0),
+                    CASE WHEN sr.net_payable_centavos > COALESCE(paid.total_paid, 0)
+                        THEN sr.net_payable_centavos - COALESCE(paid.total_paid, 0) ELSE 0 END,
+                    sr.sync_state, sr.updated_at
+             FROM service_records_cache sr
+             LEFT JOIN clients_cache c ON c.id = sr.client_id
+             LEFT JOIN providers_cache p ON p.id = sr.provider_id
+             LEFT JOIN (
+                 SELECT service_record_id, SUM(amount_centavos) AS total_paid
+                 FROM payments_cache
+                 WHERE status != 'voided'
+                 GROUP BY service_record_id
+             ) paid ON paid.service_record_id = sr.id
+             WHERE (?1 IS NULL OR sr.client_id = ?1)
+               AND (?2 IS NULL
+                    OR LOWER(sr.service_name) LIKE ?2
+                    OR LOWER(COALESCE(c.full_name, '')) LIKE ?2
+                    OR LOWER(COALESCE(sr.summary, '')) LIKE ?2)
+             ORDER BY sr.recorded_at DESC",
+        )
+        .map_err(|err| format!("Failed preparing service_records query: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![cid, like], |row| {
+            Ok(ServiceRecordRow {
+                id: row.get(0)?,
+                client_id: row.get(1)?,
+                client_name: row.get(2)?,
+                appointment_id: row.get(3)?,
+                provider_id: row.get(4)?,
+                provider_name: row.get(5)?,
+                service_id: row.get(6)?,
+                service_name: row.get(7)?,
+                gross_fee_centavos: row.get(8)?,
+                vat_exempt_centavos: row.get(9)?,
+                discount_type: row.get(10)?,
+                discount_value: row.get(11)?,
+                discount_amount_centavos: row.get(12)?,
+                net_payable_centavos: row.get(13)?,
+                is_vat_exempt_applied: row.get::<_, i64>(14)? != 0,
+                osca_pwd_id: row.get(15)?,
+                discount_reason: row.get(16)?,
+                summary: row.get(17)?,
+                notes: row.get(18)?,
+                dental_data_json: row.get(19)?,
+                recorded_at: row.get(20)?,
+                confirmed_paid_centavos: row.get(21)?,
+                remaining_balance_centavos: row.get(22)?,
+                sync_state: row.get(23)?,
+                updated_at: row.get(24)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying service_records: {err}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading service_record row: {err}"))
+}
+
+pub fn list_payments(
+    conn: &Connection,
+    search: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<Vec<PaymentRow>, String> {
+    let like = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+    let cid = client_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT pay.id, pay.service_record_id, pay.client_id, COALESCE(c.full_name, ''),
+                    sr.service_name, pay.amount_centavos, pay.currency, pay.method,
+                    pay.status, pay.payer_type, pay.payer_name, pay.provider_reference,
+                    pay.provisional_receipt_no, pay.official_receipt_no, pay.paid_at,
+                    pay.sync_state, pay.updated_at,
+                    sr.gross_fee_centavos, sr.vat_exempt_centavos, sr.discount_type,
+                    sr.discount_amount_centavos, sr.net_payable_centavos, sr.osca_pwd_id,
+                    sr.is_vat_exempt_applied,
+                    CASE WHEN sr.id IS NOT NULL THEN
+                        CASE WHEN sr.net_payable_centavos > COALESCE(paid.total_paid, 0)
+                            THEN sr.net_payable_centavos - COALESCE(paid.total_paid, 0) ELSE 0 END
+                        ELSE NULL END
+             FROM payments_cache pay
+             LEFT JOIN clients_cache c ON c.id = pay.client_id
+             LEFT JOIN service_records_cache sr ON sr.id = pay.service_record_id
+             LEFT JOIN (
+                 SELECT service_record_id, SUM(amount_centavos) AS total_paid
+                 FROM payments_cache
+                 WHERE status != 'voided'
+                 GROUP BY service_record_id
+             ) paid ON paid.service_record_id = pay.service_record_id
+             WHERE (?1 IS NULL OR pay.client_id = ?1)
+               AND (?2 IS NULL
+                    OR LOWER(COALESCE(c.full_name, '')) LIKE ?2
+                    OR LOWER(COALESCE(pay.official_receipt_no, '')) LIKE ?2
+                    OR LOWER(COALESCE(pay.provisional_receipt_no, '')) LIKE ?2
+                    OR LOWER(COALESCE(sr.service_name, '')) LIKE ?2
+                    OR LOWER(pay.method) LIKE ?2)
+             ORDER BY pay.paid_at DESC",
+        )
+        .map_err(|err| format!("Failed preparing payments query: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![cid, like], |row| {
+            let is_vat_raw: Option<i64> = row.get(23)?;
+            Ok(PaymentRow {
+                id: row.get(0)?,
+                service_record_id: row.get(1)?,
+                client_id: row.get(2)?,
+                client_name: row.get(3)?,
+                service_name: row.get(4)?,
+                amount_centavos: row.get(5)?,
+                currency: row.get(6)?,
+                method: row.get(7)?,
+                status: row.get(8)?,
+                payer_type: row.get(9)?,
+                payer_name: row.get(10)?,
+                provider_reference: row.get(11)?,
+                provisional_receipt_no: row.get(12)?,
+                official_receipt_no: row.get(13)?,
+                paid_at: row.get(14)?,
+                sync_state: row.get(15)?,
+                updated_at: row.get(16)?,
+                gross_fee_centavos: row.get(17)?,
+                vat_exempt_centavos: row.get(18)?,
+                discount_type: row.get(19)?,
+                discount_amount_centavos: row.get(20)?,
+                net_payable_centavos: row.get(21)?,
+                osca_pwd_id: row.get(22)?,
+                is_vat_exempt_applied: is_vat_raw.map(|v| v != 0),
+                remaining_balance_centavos: row.get(24)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying payments: {err}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading payment row: {err}"))
+}
+
+pub fn get_client_detail(conn: &Connection, client_id: &str) -> Result<ClientDetail, String> {
+    let client = conn
+        .query_row(
+            "SELECT c.id, c.full_name, c.phone, c.email, c.pinned_alert,
+                    c.metadata_json, c.sync_state, c.updated_at, 0, 0
+             FROM clients_cache c
+             WHERE c.id = ?1",
+            params![client_id],
+            |row| {
+                Ok(ClientRecord {
+                    id: row.get(0)?,
+                    full_name: row.get(1)?,
+                    phone: row.get(2)?,
+                    email: row.get(3)?,
+                    pinned_alert: row.get(4)?,
+                    metadata_json: row.get(5)?,
+                    sync_state: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    balance_due_centavos: row.get(8)?,
+                    service_records_count: row.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| format!("Failed loading client detail: {err}"))?
+        .ok_or_else(|| "Client not found.".to_string())?;
+
+    let service_records = list_service_records(conn, None, Some(client_id))?;
+    let payments = list_payments(conn, None, Some(client_id))?;
+    let balance_due_centavos: i64 = service_records
+        .iter()
+        .map(|sr| sr.remaining_balance_centavos)
+        .sum();
+    let service_records_count = service_records.len() as i64;
+
+    Ok(ClientDetail {
+        client: ClientRecord {
+            balance_due_centavos,
+            service_records_count,
+            ..client
+        },
+        service_records,
+        payments,
+        balance_due_centavos,
     })
 }
 
@@ -362,6 +823,10 @@ mod tests {
         .expect("save session");
 
         assert!(signed_in.has_session);
+        assert_eq!(
+            get_auth_token(&conn).expect("token").as_deref(),
+            Some("sanctum-token-123")
+        );
         assert_eq!(signed_in.device_id, initial.device_id);
         assert_eq!(signed_in.api_base_url, "https://demo.folix.ph");
         assert_eq!(signed_in.active_org_id.as_deref(), Some("org-1"));
@@ -369,6 +834,7 @@ mod tests {
 
         let signed_out = clear_auth_session(&mut conn).expect("clear session");
         assert!(!signed_out.has_session);
+        assert!(get_auth_token(&conn).expect("cleared token").is_none());
         assert_eq!(signed_out.device_id, initial.device_id);
         assert_eq!(signed_out.api_base_url, "https://demo.folix.ph");
         assert!(signed_out.active_org_id.is_none());
@@ -385,8 +851,8 @@ mod tests {
                 idempotency_key: None,
                 entity_type: "client".to_string(),
                 entity_id: "client-001".to_string(),
-                action: "upsert".to_string(),
-                payload_json: r#"{"fullName":"Maria Santos"}"#.to_string(),
+                action: "create".to_string(),
+                payload_json: r#"{"full_name":"Maria Santos"}"#.to_string(),
             },
         )
         .expect("enqueue item");
