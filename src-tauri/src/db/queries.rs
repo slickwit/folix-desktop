@@ -1,22 +1,21 @@
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use super::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput, ClientDetail,
     ClientRecord, EnqueueOutboxInput, OrganizationRecord, OutboxItem, PaymentRow, ProviderRecord,
-    ServiceCatalogRecord, ServiceRecordRow, WorkspaceSnapshot,
+    ServiceCatalogRecord, ServiceRecordRow, SupportDiagnostics, WorkspaceSnapshot,
 };
+use super::token_store;
 
 pub const META_DEVICE_ID: &str = "device_id";
 pub const META_API_BASE_URL: &str = "api_base_url";
 pub const META_LAST_SYNCED_AT: &str = "last_synced_at";
 pub const META_ACTIVE_ORG_ID: &str = "active_org_id";
 pub const META_USER_PROFILE_JSON: &str = "user_profile_json";
-
-/// Auth token key stored in `app_meta` behind dedicated helpers so Phase 2+
-/// can swap the storage backend to an OS keychain without changing callers.
-const META_AUTH_TOKEN: &str = "auth_token";
+pub const META_DEVICE_SETTINGS_JSON: &str = "device_settings_json";
 
 fn default_api_base_url() -> &'static str {
     if cfg!(debug_assertions) {
@@ -52,22 +51,146 @@ fn delete_meta(conn: &Connection, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Encapsulated auth token persistence. Swap these helpers for OS keychain
-/// storage (e.g. `keyring`) in a later hardening phase.
-fn save_auth_token(conn: &Connection, token: &str) -> Result<(), String> {
-    set_meta(conn, META_AUTH_TOKEN, token)
+/// Auth token persistence delegated to OS-native keychain via `token_store`.
+fn save_auth_token(_conn: &Connection, token: &str) -> Result<(), String> {
+    token_store::save_token(token)
 }
 
-pub fn get_auth_token(conn: &Connection) -> Result<Option<String>, String> {
-    Ok(get_meta(conn, META_AUTH_TOKEN)?.filter(|value| !value.trim().is_empty()))
+pub fn get_auth_token(_conn: &Connection) -> Result<Option<String>, String> {
+    token_store::get_token()
 }
 
 fn has_auth_token(conn: &Connection) -> Result<bool, String> {
     Ok(get_auth_token(conn)?.is_some())
 }
 
-fn clear_auth_token(conn: &Connection) -> Result<(), String> {
-    delete_meta(conn, META_AUTH_TOKEN)
+fn clear_auth_token(_conn: &Connection) -> Result<(), String> {
+    token_store::clear_token()
+}
+
+pub fn get_device_settings(conn: &Connection) -> Result<Option<String>, String> {
+    get_meta(conn, META_DEVICE_SETTINGS_JSON)
+}
+
+pub fn save_device_settings(conn: &Connection, settings_json: &str) -> Result<(), String> {
+    let trimmed = settings_json.trim();
+    if trimmed.is_empty() {
+        return Err("Device settings payload cannot be empty.".to_string());
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .map_err(|err| format!("Device settings must be valid JSON: {err}"))?;
+    set_meta(conn, META_DEVICE_SETTINGS_JSON, trimmed)
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let s = canonical.to_string_lossy().to_lowercase();
+        PathBuf::from(s)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        canonical
+    }
+}
+
+/// Export an atomic, WAL-safe snapshot of the local SQLite database via
+/// `VACUUM INTO`, explicitly refusing to overwrite the active database file.
+pub fn export_local_backup(
+    conn: &Connection,
+    active_db_path: &Path,
+    dest_path: &str,
+) -> Result<String, String> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err("Backup destination path cannot be empty.".to_string());
+    }
+
+    let dest = Path::new(trimmed);
+    if normalize_path_for_compare(dest) == normalize_path_for_compare(active_db_path) {
+        return Err("Backup destination cannot overwrite the active database file.".to_string());
+    }
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed creating backup directory: {err}"))?;
+        }
+    }
+
+    if dest.exists() {
+        std::fs::remove_file(dest)
+            .map_err(|err| format!("Failed replacing existing backup file: {err}"))?;
+    }
+
+    conn.execute("VACUUM INTO ?1", params![trimmed])
+        .map_err(|err| format!("Failed exporting SQLite backup: {err}"))?;
+
+    Ok(trimmed.to_string())
+}
+
+fn extract_host_only(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (Some(s), r),
+        None => (None, trimmed),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+
+    if host_port.is_empty() {
+        return "unconfigured".to_string();
+    }
+
+    match scheme {
+        Some(s) => format!("{s}://{host_port}"),
+        None => host_port.to_string(),
+    }
+}
+
+/// Return redacted support diagnostics containing zero auth tokens or client PII.
+pub fn get_support_diagnostics(
+    conn: &Connection,
+    active_db_path: &Path,
+) -> Result<SupportDiagnostics, String> {
+    ensure_initial_meta(conn)?;
+
+    let device_id = get_meta(conn, META_DEVICE_ID)?
+        .ok_or_else(|| "Missing device_id in app_meta.".to_string())?;
+    let api_base_url = get_meta(conn, META_API_BASE_URL)?
+        .unwrap_or_else(|| default_api_base_url().to_string());
+    let last_synced_at = get_meta(conn, META_LAST_SYNCED_AT)?;
+    let schema_version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let db_size_bytes = std::fs::metadata(active_db_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let pending_outbox_count = count_outbox_by_status(conn, "pending")?;
+    let failed_outbox_count = count_outbox_by_status(conn, "failed")?;
+    let conflict_outbox_count = count_outbox_by_status(conn, "conflict")?;
+
+    Ok(SupportDiagnostics {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        device_id,
+        schema_version,
+        db_size_bytes,
+        api_host: extract_host_only(&api_base_url),
+        last_synced_at,
+        pending_outbox_count,
+        failed_outbox_count,
+        conflict_outbox_count,
+    })
 }
 
 fn normalize_url(raw: &str) -> Result<String, String> {
@@ -874,5 +997,89 @@ mod tests {
         assert_eq!(state.pending_outbox_count, 1);
         assert_eq!(state.failed_outbox_count, 0);
         assert_eq!(state.conflict_outbox_count, 0);
+    }
+
+    #[test]
+    fn legacy_plaintext_token_migrates_to_keychain_and_deletes_meta_row() {
+        let conn = setup_in_memory_db();
+        clear_auth_token(&conn).expect("reset test token");
+        set_meta(&conn, "auth_token", "legacy-secret-token").expect("seed legacy token");
+
+        token_store::migrate_legacy_token_from_meta(&conn).expect("migrate legacy token");
+
+        assert_eq!(
+            get_meta(&conn, "auth_token").expect("check meta deleted"),
+            None
+        );
+        assert_eq!(
+            get_auth_token(&conn).expect("read migrated token").as_deref(),
+            Some("legacy-secret-token")
+        );
+        clear_auth_token(&conn).expect("cleanup");
+    }
+
+    #[test]
+    fn backup_uses_vacuum_into_and_blocks_active_db_overwrite() {
+        let temp_dir = std::env::temp_dir().join(format!("folix-backup-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("folix-desktop.db");
+        let backup_path = temp_dir.join("backup.db");
+
+        let mut conn = Connection::open(&db_path).expect("open file db");
+        run_migrations(&mut conn).expect("run migrations");
+        ensure_initial_meta(&conn).expect("seed meta");
+
+        let overwrite_err =
+            export_local_backup(&conn, &db_path, db_path.to_str().expect("db path str"));
+        assert!(overwrite_err.is_err());
+
+        let exported =
+            export_local_backup(&conn, &db_path, backup_path.to_str().expect("backup path str"))
+                .expect("export backup");
+        assert_eq!(exported, backup_path.to_str().unwrap());
+        assert!(backup_path.exists());
+        assert!(std::fs::metadata(&backup_path).expect("backup meta").len() > 0);
+
+        let backup_conn = Connection::open(&backup_path).expect("open backup");
+        let schema_v: i64 = backup_conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("backup schema version");
+        assert_eq!(schema_v, 2);
+
+        drop(backup_conn);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn support_diagnostics_redacts_tokens_url_credentials_and_pii() {
+        let mut conn = setup_in_memory_db();
+        save_auth_session(
+            &mut conn,
+            AuthSessionInput {
+                token: "super-secret-sanctum-token".to_string(),
+                api_base_url: Some(
+                    "https://user:pass@clinic.folix.ph:8443/api/v1?secret=xyz".to_string(),
+                ),
+                active_org_id: Some("org-secret".to_string()),
+                user_profile_json: Some(r#"{"name":"Sensitive User","email":"a@b.com"}"#.to_string()),
+            },
+        )
+        .expect("save session");
+
+        let diag = get_support_diagnostics(&conn, Path::new("nonexistent.db")).expect("diagnostics");
+        let serialized = serde_json::to_string(&diag).expect("serialize diagnostics");
+
+        assert_eq!(diag.api_host, "https://clinic.folix.ph:8443");
+        assert_eq!(diag.schema_version, 2);
+        assert!(!serialized.contains("super-secret-sanctum-token"));
+        assert!(!serialized.contains("user:pass"));
+        assert!(!serialized.contains("secret=xyz"));
+        assert!(!serialized.contains("Sensitive User"));
+        assert!(!serialized.contains("a@b.com"));
+
+        clear_auth_session(&mut conn).expect("cleanup");
     }
 }

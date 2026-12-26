@@ -1,0 +1,142 @@
+/// Pure-ASCII currency formatting for ESC/POS thermal printers so budget
+/// units never emit garbled glyphs for `₱`.
+#[allow(dead_code)]
+pub fn format_php_ascii(centavos: i64) -> String {
+    let negative = centavos < 0;
+    let abs = centavos.unsigned_abs();
+    let major = abs / 100;
+    let minor = abs % 100;
+
+    let major_str = major.to_string();
+    let mut with_commas = String::with_capacity(major_str.len() + major_str.len() / 3);
+    for (idx, ch) in major_str.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            with_commas.push(',');
+        }
+        with_commas.push(ch);
+    }
+    let formatted_major: String = with_commas.chars().rev().collect();
+
+    if negative {
+        format!("-PHP {formatted_major}.{minor:02}")
+    } else {
+        format!("PHP {formatted_major}.{minor:02}")
+    }
+}
+
+/// Deterministic word-wrapping helper guaranteeing no returned line exceeds `width` chars.
+#[allow(dead_code)]
+pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+
+    let mut lines = Vec::new();
+    for raw_line in text.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            let word_len = word.chars().count();
+            if word_len > width {
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                }
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(width) {
+                    let s: String = chunk.iter().collect();
+                    if chunk.len() == width {
+                        lines.push(s);
+                    } else {
+                        current = s;
+                    }
+                }
+                continue;
+            }
+
+            if current.is_empty() {
+                current.push_str(word);
+            } else if current.chars().count() + 1 + word_len <= width {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+            }
+        }
+
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+
+    lines
+}
+
+/// Aligns `left` and `right` values inside an exact `width`-column line.
+#[allow(dead_code)]
+pub fn format_two_col(left: &str, right: &str, width: usize) -> String {
+    let right_len = right.chars().count();
+    if right_len >= width {
+        return right.chars().take(width).collect();
+    }
+
+    let max_left = width - right_len - 1;
+    let left_trimmed: String = if left.chars().count() > max_left {
+        left.chars().take(max_left).collect()
+    } else {
+        left.to_string()
+    };
+
+    let padding = width - left_trimmed.chars().count() - right_len;
+    format!("{left_trimmed}{}{right}", " ".repeat(padding))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_php_ascii_uses_ascii_php_prefix_without_peso_glyph() {
+        let formatted = format_php_ascii(125050);
+        assert_eq!(formatted, "PHP 1,250.50");
+        assert!(formatted.is_ascii());
+        assert!(!formatted.contains('₱'));
+
+        assert_eq!(format_php_ascii(0), "PHP 0.00");
+        assert_eq!(format_php_ascii(-20000), "-PHP 200.00");
+        assert_eq!(format_php_ascii(123456789), "PHP 1,234,567.89");
+    }
+
+    #[test]
+    fn wrap_line_respects_32_and_48_column_limits() {
+        let text = "Acknowledgment Receipt — Supplementary proof of payment only. Not an Official BIR Sales/Service Invoice.";
+
+        for width in [32usize, 48usize] {
+            let wrapped = wrap_line(text, width);
+            assert!(!wrapped.is_empty());
+            for line in &wrapped {
+                assert!(
+                    line.chars().count() <= width,
+                    "line exceeded width {width}: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_two_col_aligns_to_exact_width() {
+        let line_32 = format_two_col("Tooth Extraction & Cleaning Very Long", "PHP 1,120.00", 32);
+        assert_eq!(line_32.chars().count(), 32);
+        assert!(line_32.ends_with("PHP 1,120.00"));
+        assert!(line_32.is_ascii());
+
+        let line_48 = format_two_col("Net Payable", "PHP 800.00", 48);
+        assert_eq!(line_48.chars().count(), 48);
+        assert!(line_48.ends_with("PHP 800.00"));
+    }
+}

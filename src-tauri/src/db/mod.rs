@@ -3,16 +3,21 @@ pub mod models;
 pub mod mutations;
 pub mod queries;
 pub mod reconcile;
+pub mod token_store;
 
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub struct DbState(pub Mutex<Connection>);
+pub struct DbState {
+    pub conn: Mutex<Connection>,
+    pub db_path: PathBuf,
+}
 
 /// Open (or create) `folix-desktop.db` inside `app_data_dir`, apply SQLite
-/// pragmas, run versioned migrations, and seed initial `app_meta` values.
-pub fn init_db(app_data_dir: &Path) -> Result<Connection, String> {
+/// pragmas, run versioned migrations, migrate any legacy plaintext token into
+/// the OS keychain, and seed initial `app_meta` values.
+pub fn init_db(app_data_dir: &Path) -> Result<(Connection, PathBuf), String> {
     std::fs::create_dir_all(app_data_dir)
         .map_err(|err| format!("Failed to create app data directory: {err}"))?;
 
@@ -22,9 +27,10 @@ pub fn init_db(app_data_dir: &Path) -> Result<Connection, String> {
 
     configure_connection(&conn)?;
     migrations::run_migrations(&mut conn)?;
+    token_store::migrate_legacy_token_from_meta(&conn)?;
     queries::ensure_initial_meta(&conn)?;
 
-    Ok(conn)
+    Ok((conn, db_path))
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), String> {

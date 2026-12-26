@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod receipt;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -8,13 +9,18 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_thermal_printer::init())
         .setup(|app| {
             let app_data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|err| format!("Failed to resolve app data directory: {err}"))?;
-            let conn = db::init_db(&app_data_dir)?;
-            app.manage(db::DbState(Mutex::new(conn)));
+            let (conn, db_path) = db::init_db(&app_data_dir)?;
+            app.manage(db::DbState {
+                conn: Mutex::new(conn),
+                db_path,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -26,6 +32,10 @@ pub fn run() {
             commands::list_outbox_items,
             commands::list_pending_outbox_items,
             commands::enqueue_outbox_item,
+            commands::get_device_settings,
+            commands::save_device_settings,
+            commands::export_local_backup,
+            commands::get_support_diagnostics,
             commands::get_workspace_snapshot,
             commands::list_appointments,
             commands::list_clients,

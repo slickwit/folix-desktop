@@ -4,8 +4,8 @@ use crate::db::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput,
     BootstrapPayload, ClientDetail, ClientRecord, CreateAppointmentInput, CreateClientInput,
     CreatePaymentInput, CreateServiceRecordInput, EnqueueOutboxInput, OutboxItem, PaymentRow,
-    ServiceRecordRow, SyncOperationResult, UpdateAppointmentStatusInput, UpdateClientInput,
-    WorkspaceSnapshot,
+    ServiceRecordRow, SupportDiagnostics, SyncOperationResult, UpdateAppointmentStatusInput,
+    UpdateClientInput, WorkspaceSnapshot,
 };
 use crate::db::{mutations, queries, reconcile, DbState};
 
@@ -13,7 +13,7 @@ fn lock_db<'a>(
     state: &'a State<'_, DbState>,
 ) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
     state
-        .0
+        .conn
         .lock()
         .map_err(|_| "Failed to acquire local database lock.".to_string())
 }
@@ -73,6 +73,37 @@ pub fn enqueue_outbox_item(
 ) -> Result<OutboxItem, String> {
     let mut conn = lock_db(&state)?;
     queries::enqueue_outbox_item(&mut conn, input)
+}
+
+// ---------------------------------------------------------------------------
+// Local Device Settings, Backup & Support Diagnostics
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_device_settings(state: State<'_, DbState>) -> Result<Option<String>, String> {
+    let conn = lock_db(&state)?;
+    queries::get_device_settings(&conn)
+}
+
+#[tauri::command]
+pub fn save_device_settings(
+    state: State<'_, DbState>,
+    settings_json: String,
+) -> Result<(), String> {
+    let conn = lock_db(&state)?;
+    queries::save_device_settings(&conn, &settings_json)
+}
+
+#[tauri::command]
+pub fn export_local_backup(state: State<'_, DbState>, dest_path: String) -> Result<String, String> {
+    let conn = lock_db(&state)?;
+    queries::export_local_backup(&conn, &state.db_path, &dest_path)
+}
+
+#[tauri::command]
+pub fn get_support_diagnostics(state: State<'_, DbState>) -> Result<SupportDiagnostics, String> {
+    let conn = lock_db(&state)?;
+    queries::get_support_diagnostics(&conn, &state.db_path)
 }
 
 // ---------------------------------------------------------------------------

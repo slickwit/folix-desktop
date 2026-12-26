@@ -52,6 +52,22 @@ pub struct EnqueueOutboxInput {
     pub payload_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportDiagnostics {
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub device_id: String,
+    pub schema_version: i64,
+    pub db_size_bytes: u64,
+    pub api_host: String,
+    pub last_synced_at: Option<String>,
+    pub pending_outbox_count: i64,
+    pub failed_outbox_count: i64,
+    pub conflict_outbox_count: i64,
+}
+
 // ---------------------------------------------------------------------------
 // Local Query DTOs (camelCase for React UI)
 // ---------------------------------------------------------------------------
