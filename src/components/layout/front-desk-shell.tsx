@@ -1,4 +1,6 @@
+import { useQueryClient } from '@tanstack/react-query';
 import {
+    AlertTriangle,
     CalendarClock,
     ChevronLeft,
     ChevronRight,
@@ -27,7 +29,17 @@ import { AppLogo } from '@/components/app-logo';
 import { useTheme } from '@/components/theme-provider';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogFooter,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
 import { Separator } from '@/components/ui/separator';
+import { useTerminology } from '@/hooks/use-workspace';
+import { runBidirectionalSync } from '@/lib/sync-engine';
 import { openExternalUrl } from '@/lib/tauri-db';
 import { cn } from '@/lib/utils';
 import { useSyncStore } from '@/stores/sync-store';
@@ -40,72 +52,74 @@ type NavItem = {
     end?: boolean;
 };
 
-const NAV_ITEMS: NavItem[] = [
-    {
-        to: '/',
-        label: 'Front Desk',
-        title: "Today's Schedule & Walk-In Queue",
-        icon: CalendarClock,
-        end: true,
-    },
-    {
-        to: '/clients',
-        label: 'Clients',
-        title: 'Client Directory',
-        icon: Users,
-    },
-    {
-        to: '/records',
-        label: 'Service Records',
-        title: 'Service Records & Billing',
-        icon: ClipboardList,
-    },
-    {
-        to: '/payments',
-        label: 'Payments',
-        title: 'Payment Collection & Receipts',
-        icon: CreditCard,
-    },
-    {
-        to: '/sync',
-        label: 'Sync Queue',
-        title: 'Local SQLite & Sync Queue',
-        icon: RefreshCw,
-    },
-];
-
-function getPageTitle(pathname: string): string {
-    const exact = NAV_ITEMS.find((item) => item.to === pathname);
-    if (exact) {
-        return exact.title;
-    }
-    const prefix = NAV_ITEMS.find(
-        (item) => item.to !== '/' && pathname.startsWith(item.to),
-    );
-    return prefix?.title ?? 'Front Desk';
-}
-
 export function FrontDeskShell() {
     const [collapsed, setCollapsed] = useState(false);
+    const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
     const location = useLocation();
     const navigate = useNavigate();
+    const queryClient = useQueryClient();
     const { theme, cycleTheme } = useTheme();
+    const { organization, labels } = useTerminology();
 
     const {
         isOnline,
         isSyncing,
+        authExpired,
         apiBaseUrl,
         userProfile,
         pendingCount,
         failedCount,
         conflictCount,
         syncStatusMessage,
-        triggerManualSync,
         signOut,
     } = useSyncStore();
 
+    const navItems: NavItem[] = [
+        {
+            to: '/',
+            label: 'Front Desk',
+            title: "Today's Schedule & Walk-In Queue",
+            icon: CalendarClock,
+            end: true,
+        },
+        {
+            to: '/clients',
+            label: labels.clients,
+            title: `${labels.client} Directory`,
+            icon: Users,
+        },
+        {
+            to: '/records',
+            label: labels.serviceRecords,
+            title: `${labels.serviceRecords} & Billing`,
+            icon: ClipboardList,
+        },
+        {
+            to: '/payments',
+            label: 'Payments',
+            title: 'Payment Collection & Receipts',
+            icon: CreditCard,
+        },
+        {
+            to: '/sync',
+            label: 'Sync Queue',
+            title: 'Local SQLite & Sync Queue',
+            icon: RefreshCw,
+        },
+    ];
+
+    const pageTitle = (() => {
+        const exact = navItems.find((item) => item.to === location.pathname);
+        if (exact) {
+            return exact.title;
+        }
+        const prefix = navItems.find(
+            (item) => item.to !== '/' && location.pathname.startsWith(item.to),
+        );
+        return prefix?.title ?? 'Front Desk';
+    })();
+
     const totalQueuedIssues = pendingCount + failedCount + conflictCount;
-    const pageTitle = getPageTitle(location.pathname);
 
     const ThemeIcon =
         theme === 'dark' ? Moon : theme === 'light' ? Sun : Monitor;
@@ -142,16 +156,25 @@ export function FrontDeskShell() {
         await openExternalUrl(target);
     }
 
-    async function handleSignOut() {
+    async function performSignOut() {
+        setSignOutConfirmOpen(false);
         await signOut();
         navigate('/login', { replace: true });
+    }
+
+    function handleSignOutClick() {
+        if (totalQueuedIssues > 0) {
+            setSignOutConfirmOpen(true);
+            return;
+        }
+        void performSignOut();
     }
 
     return (
         <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
             <aside
                 className={cn(
-                    'flex h-full shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200',
+                    'no-print flex h-full shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200',
                     collapsed ? 'w-[68px]' : 'w-64',
                 )}
             >
@@ -163,7 +186,11 @@ export function FrontDeskShell() {
                 >
                     {!collapsed && (
                         <AppLogo
-                            title={userProfile?.organizationName ?? 'Folix'}
+                            title={
+                                organization?.name ??
+                                userProfile?.organizationName ??
+                                'Folix'
+                            }
                             subtitle="Front Desk"
                         />
                     )}
@@ -191,7 +218,7 @@ export function FrontDeskShell() {
                     className="flex flex-1 flex-col gap-1 overflow-y-auto p-2.5"
                     aria-label="Front-desk navigation"
                 >
-                    {NAV_ITEMS.map((item) => {
+                    {navItems.map((item) => {
                         const Icon = item.icon;
                         const isSyncItem = item.to === '/sync';
 
@@ -261,7 +288,7 @@ export function FrontDeskShell() {
                         type="button"
                         variant="ghost"
                         size={collapsed ? 'icon-sm' : 'sm'}
-                        onClick={handleOpenWebDashboard}
+                        onClick={() => void handleOpenWebDashboard()}
                         className={cn(
                             collapsed
                                 ? 'mx-auto'
@@ -294,7 +321,7 @@ export function FrontDeskShell() {
                         type="button"
                         variant="ghost"
                         size={collapsed ? 'icon-sm' : 'sm'}
-                        onClick={handleSignOut}
+                        onClick={handleSignOutClick}
                         className={cn(
                             collapsed
                                 ? 'mx-auto'
@@ -309,7 +336,7 @@ export function FrontDeskShell() {
             </aside>
 
             <div className="flex min-w-0 flex-1 flex-col">
-                <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/80 px-5 backdrop-blur-xs">
+                <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/80 px-5 backdrop-blur-xs">
                     <div className="flex min-w-0 items-center gap-3">
                         <h1 className="truncate text-base font-semibold tracking-tight text-foreground">
                             {pageTitle}
@@ -351,8 +378,10 @@ export function FrontDeskShell() {
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={!isOnline || isSyncing}
-                            onClick={() => void triggerManualSync()}
+                            disabled={!isOnline || isSyncing || authExpired}
+                            onClick={() =>
+                                void runBidirectionalSync(queryClient)
+                            }
                         >
                             <RefreshCw
                                 className={cn(
@@ -365,12 +394,63 @@ export function FrontDeskShell() {
                     </div>
                 </header>
 
+                {authExpired && (
+                    <div className="no-print flex flex-wrap items-center justify-between gap-3 border-b border-amber-600/25 bg-status-warning px-5 py-2.5 text-xs text-status-warning-foreground dark:border-amber-400/30">
+                        <div className="flex items-center gap-2">
+                            <AlertTriangle className="size-4 shrink-0" />
+                            <span>
+                                Session expired — sign in again to resume
+                                syncing. Your unsynced local changes are safe.
+                            </span>
+                        </div>
+                        <Button asChild size="xs" variant="outline">
+                            <Link to="/login?reauth=1">Re-authenticate</Link>
+                        </Button>
+                    </div>
+                )}
+
                 <main className="flex-1 overflow-y-auto p-6">
                     <div className="mx-auto w-full max-w-6xl">
                         <Outlet />
                     </div>
                 </main>
             </div>
+
+            <Dialog
+                open={signOutConfirmOpen}
+                onOpenChange={setSignOutConfirmOpen}
+            >
+                <DialogContent className="sm:max-w-md">
+                    <DialogHeader>
+                        <DialogTitle>Unsynced Local Changes</DialogTitle>
+                        <DialogDescription>
+                            You have {totalQueuedIssues} queued item
+                            {totalQueuedIssues === 1 ? '' : 's'} in the local
+                            outbox ({pendingCount} pending, {failedCount}{' '}
+                            failed, {conflictCount} conflict
+                            {conflictCount === 1 ? '' : 's'}). Your local data
+                            will stay in SQLite, but background sync will pause
+                            until you sign back in.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => setSignOutConfirmOpen(false)}
+                        >
+                            Stay Signed In
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="destructive"
+                            onClick={() => void performSignOut()}
+                        >
+                            Sign Out Anyway
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </div>
     );
 }

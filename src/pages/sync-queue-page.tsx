@@ -1,11 +1,15 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+    AlertTriangle,
     Check,
+    CheckCircle2,
     Copy,
     Database,
-    FlaskConical,
     RefreshCw,
+    RotateCcw,
     Save,
+    Wifi,
+    WifiOff,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
@@ -20,14 +24,22 @@ import {
 } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { formatPhpCentavos } from '@/lib/billing-math';
 import {
-    enqueueOutboxItem,
+    invalidateWorkspaceQueries,
+    runBidirectionalSync,
+} from '@/lib/sync-engine';
+import {
+    discardConflictItem,
     getAppBootstrapState,
     isTauriRuntime,
     listOutboxItems,
+    retryAllFailedOutbox,
+    retryOutboxItem,
 } from '@/lib/tauri-db';
 import { cn } from '@/lib/utils';
 import { useSyncStore } from '@/stores/sync-store';
+import type { OutboxItem } from '@/types/folix';
 
 type FilterTab = 'all' | 'pending' | 'failed' | 'conflict';
 
@@ -72,16 +84,60 @@ function formatTimestamp(iso: string | null): string {
     return parsed.toLocaleString();
 }
 
+function parseConflictDetails(item: OutboxItem): {
+    confirmedPaidCentavos: number | null;
+    remainingBalanceCentavos: number | null;
+    serverRecordJson: string | null;
+} {
+    if (!item.conflictPayloadJson) {
+        return {
+            confirmedPaidCentavos: null,
+            remainingBalanceCentavos: null,
+            serverRecordJson: null,
+        };
+    }
+
+    try {
+        const parsed = JSON.parse(item.conflictPayloadJson) as Record<
+            string,
+            unknown
+        >;
+        return {
+            confirmedPaidCentavos:
+                typeof parsed.confirmed_paid_centavos === 'number'
+                    ? parsed.confirmed_paid_centavos
+                    : null,
+            remainingBalanceCentavos:
+                typeof parsed.remaining_balance_centavos === 'number'
+                    ? parsed.remaining_balance_centavos
+                    : null,
+            serverRecordJson: JSON.stringify(parsed, null, 2),
+        };
+    } catch {
+        return {
+            confirmedPaidCentavos: null,
+            remainingBalanceCentavos: null,
+            serverRecordJson: item.conflictPayloadJson,
+        };
+    }
+}
+
 export function SyncQueuePage() {
     const queryClient = useQueryClient();
-    const { hydrateFromBootstrap, updateApiBaseUrl } = useSyncStore();
+    const {
+        isOnline,
+        isSyncing,
+        lastSyncError,
+        hydrateFromBootstrap,
+        updateApiBaseUrl,
+    } = useSyncStore();
 
     const [filter, setFilter] = useState<FilterTab>('all');
     const [copied, setCopied] = useState(false);
     const [serverInput, setServerInput] = useState('');
     const [savingUrl, setSavingUrl] = useState(false);
     const [urlSavedNotice, setUrlSavedNotice] = useState<string | null>(null);
-    const [enqueueing, setEnqueueing] = useState(false);
+    const [busyItemId, setBusyItemId] = useState<string | null>(null);
 
     const bootstrapQuery = useQuery({
         queryKey: ['app-bootstrap'],
@@ -133,30 +189,47 @@ export function SyncQueuePage() {
     }
 
     async function handleRefresh() {
-        await Promise.all([
-            queryClient.invalidateQueries({ queryKey: ['app-bootstrap'] }),
-            queryClient.invalidateQueries({ queryKey: ['sync-outbox'] }),
-        ]);
+        await invalidateWorkspaceQueries(queryClient);
     }
 
-    async function handleEnqueueTestMutation() {
-        setEnqueueing(true);
+    async function handleSyncNow() {
+        await runBidirectionalSync(queryClient);
+    }
+
+    async function handleRetryItem(id: string) {
+        setBusyItemId(id);
         try {
-            const entityId = `test-client-${Date.now()}`;
-            await enqueueOutboxItem({
-                entityType: 'client',
-                entityId,
-                action: 'upsert',
-                payloadJson: JSON.stringify({
-                    id: entityId,
-                    fullName: 'Maria Santos (Sample)',
-                    phone: '0917-555-0100',
-                    source: 'folix-desktop-phase1-smoke-test',
-                }),
-            });
+            await retryOutboxItem(id);
+            await handleRefresh();
+            if (isOnline) {
+                await runBidirectionalSync(queryClient);
+            }
+        } finally {
+            setBusyItemId(null);
+        }
+    }
+
+    async function handleRetryAllFailed() {
+        setBusyItemId('__all__');
+        try {
+            await retryAllFailedOutbox();
+            await handleRefresh();
+            if (isOnline) {
+                await runBidirectionalSync(queryClient);
+            }
+        } finally {
+            setBusyItemId(null);
+        }
+    }
+
+    async function handleResolveConflict(id: string) {
+        setBusyItemId(id);
+        try {
+            await discardConflictItem(id);
+            await useSyncStore.getState().refreshBootstrap();
             await handleRefresh();
         } finally {
-            setEnqueueing(false);
+            setBusyItemId(null);
         }
     }
 
@@ -165,10 +238,10 @@ export function SyncQueuePage() {
             <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                     <h2 className="text-xl font-semibold tracking-tight">
-                        Sync Queue Inspector
+                        Sync Queue &amp; Conflict Resolver
                     </h2>
                     <p className="text-sm text-muted-foreground">
-                        Live view reading directly from{' '}
+                        Live outbox in{' '}
                         <span className="font-mono text-xs">
                             folix-desktop.db
                         </span>{' '}
@@ -184,19 +257,20 @@ export function SyncQueuePage() {
                     </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                    {import.meta.env.DEV && (
+                <div className="flex flex-wrap items-center gap-2">
+                    {(bootstrap?.failedOutboxCount ?? 0) > 0 && (
                         <Button
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={enqueueing}
-                            onClick={() => void handleEnqueueTestMutation()}
+                            disabled={busyItemId === '__all__'}
+                            onClick={() => void handleRetryAllFailed()}
                         >
-                            <FlaskConical className="size-3.5" />
-                            Enqueue Test Mutation
+                            <RotateCcw className="size-3.5" />
+                            Retry All Failed
                         </Button>
                     )}
+
                     <Button
                         type="button"
                         variant="outline"
@@ -206,25 +280,59 @@ export function SyncQueuePage() {
                         <RefreshCw
                             className={cn(
                                 'size-3.5',
-                                (bootstrapQuery.isFetching ||
-                                    outboxQuery.isFetching) &&
-                                    'animate-spin',
+                                outboxQuery.isFetching && 'animate-spin',
                             )}
                         />
                         Refresh
                     </Button>
+
+                    <Button
+                        type="button"
+                        size="sm"
+                        disabled={!isOnline || isSyncing}
+                        onClick={() => void handleSyncNow()}
+                    >
+                        <RefreshCw
+                            className={cn(
+                                'size-3.5',
+                                isSyncing && 'animate-spin',
+                            )}
+                        />
+                        {isSyncing ? 'Syncing...' : 'Sync Now'}
+                    </Button>
                 </div>
             </div>
+
+            {lastSyncError && (
+                <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-xl border border-red-600/20 bg-status-danger px-4 py-3 text-xs text-status-danger-foreground dark:border-red-400/25"
+                >
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                    <span>{lastSyncError}</span>
+                </div>
+            )}
 
             <div className="grid gap-4 lg:grid-cols-2">
                 <Card>
                     <CardHeader className="pb-3">
-                        <CardTitle className="flex items-center gap-2 text-base">
-                            <Database className="size-4 text-primary" />
-                            Device &amp; Sync Metadata
-                        </CardTitle>
+                        <div className="flex items-center justify-between gap-2">
+                            <CardTitle className="flex items-center gap-2 text-base">
+                                <Database className="size-4 text-primary" />
+                                Device &amp; Connection
+                            </CardTitle>
+                            <Badge variant={isOnline ? 'success' : 'danger'}>
+                                {isOnline ? (
+                                    <Wifi className="size-3" />
+                                ) : (
+                                    <WifiOff className="size-3" />
+                                )}
+                                {isOnline ? 'Online' : 'Offline'}
+                            </Badge>
+                        </div>
                         <CardDescription>
-                            Persisted in local `app_meta` table.
+                            Authoritative sync cursor stored in local
+                            `app_meta`.
                         </CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
@@ -314,7 +422,7 @@ export function SyncQueuePage() {
                             <p className="text-xs font-medium text-status-info-foreground">
                                 Pending
                             </p>
-                            <p className="mt-1 font-mono text-2xl font-bold text-status-info-foreground">
+                            <p className="mt-1 font-mono text-2xl font-bold text-status-info-foreground tabular-nums">
                                 {bootstrap?.pendingOutboxCount ?? 0}
                             </p>
                         </div>
@@ -322,7 +430,7 @@ export function SyncQueuePage() {
                             <p className="text-xs font-medium text-status-warning-foreground">
                                 Failed
                             </p>
-                            <p className="mt-1 font-mono text-2xl font-bold text-status-warning-foreground">
+                            <p className="mt-1 font-mono text-2xl font-bold text-status-warning-foreground tabular-nums">
                                 {bootstrap?.failedOutboxCount ?? 0}
                             </p>
                         </div>
@@ -330,7 +438,7 @@ export function SyncQueuePage() {
                             <p className="text-xs font-medium text-status-danger-foreground">
                                 Conflicts
                             </p>
-                            <p className="mt-1 font-mono text-2xl font-bold text-status-danger-foreground">
+                            <p className="mt-1 font-mono text-2xl font-bold text-status-danger-foreground tabular-nums">
                                 {bootstrap?.conflictOutboxCount ?? 0}
                             </p>
                         </div>
@@ -345,8 +453,8 @@ export function SyncQueuePage() {
                             Queued Mutations (`sync_outbox`)
                         </CardTitle>
                         <CardDescription>
-                            Append-only queue guaranteeing idempotent offline
-                            sync writes.
+                            Failed items can be retried; conflicts show server
+                            state for safe resolution.
                         </CardDescription>
                     </div>
                     <div className="flex items-center gap-1 rounded-lg border border-border bg-muted/50 p-1">
@@ -366,72 +474,181 @@ export function SyncQueuePage() {
                     </div>
                 </CardHeader>
                 <CardContent>
-                    {outboxQuery.isError ? (
-                        <div className="rounded-lg border border-red-600/20 bg-status-danger p-4 text-sm text-status-danger-foreground">
-                            Failed to load outbox items:{' '}
-                            {outboxQuery.error instanceof Error
-                                ? outboxQuery.error.message
-                                : 'Unknown error'}
-                        </div>
-                    ) : outboxItems.length === 0 ? (
+                    {outboxItems.length === 0 ? (
                         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-12 text-center">
-                            <Database className="mb-3 size-8 text-muted-foreground" />
+                            <CheckCircle2 className="mb-3 size-8 text-primary" />
                             <p className="text-sm font-medium text-foreground">
-                                Outbox is empty
+                                {filter === 'all'
+                                    ? 'All changes synced'
+                                    : `No ${filter} mutations`}
                             </p>
                             <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                                {filter === 'all'
-                                    ? 'All local mutations are synced. Use "Enqueue Test Mutation" in dev mode to verify real SQLite outbox persistence.'
-                                    : `No ${filter} mutations in sync_outbox.`}
+                                Every offline front-desk mutation queues here
+                                with an idempotency key until acknowledged by
+                                Laravel.
                             </p>
                         </div>
                     ) : (
                         <div className="space-y-3">
-                            {outboxItems.map((item) => (
-                                <div
-                                    key={item.id}
-                                    className="rounded-xl border border-border bg-background/60 p-4"
-                                >
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            <Badge
-                                                variant={statusBadgeVariant(
-                                                    item.status,
+                            {outboxItems.map((item) => {
+                                const isConflict = item.status === 'conflict';
+                                const isFailed = item.status === 'failed';
+                                const conflictInfo = isConflict
+                                    ? parseConflictDetails(item)
+                                    : null;
+
+                                return (
+                                    <div
+                                        key={item.id}
+                                        className="rounded-xl border border-border bg-background/60 p-4"
+                                    >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Badge
+                                                    variant={statusBadgeVariant(
+                                                        item.status,
+                                                    )}
+                                                >
+                                                    {item.status}
+                                                </Badge>
+                                                <Badge variant="tag">
+                                                    {item.entityType}
+                                                </Badge>
+                                                <Badge variant="tagAccent">
+                                                    {item.action}
+                                                </Badge>
+                                                {item.errorCode && (
+                                                    <Badge variant="danger">
+                                                        {item.errorCode}
+                                                    </Badge>
                                                 )}
-                                            >
-                                                {item.status}
-                                            </Badge>
-                                            <Badge variant="tag">
-                                                {item.entityType}
-                                            </Badge>
-                                            <Badge variant="tagAccent">
-                                                {item.action}
-                                            </Badge>
-                                            <span className="font-mono text-xs text-foreground">
-                                                {item.entityId}
+                                                <span className="font-mono text-xs text-foreground">
+                                                    {item.entityId}
+                                                </span>
+                                            </div>
+
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-xs text-muted-foreground">
+                                                    {formatTimestamp(
+                                                        item.createdAt,
+                                                    )}
+                                                </span>
+                                                {isFailed && (
+                                                    <Button
+                                                        type="button"
+                                                        variant="outline"
+                                                        size="xs"
+                                                        disabled={
+                                                            busyItemId ===
+                                                            item.id
+                                                        }
+                                                        onClick={() =>
+                                                            void handleRetryItem(
+                                                                item.id,
+                                                            )
+                                                        }
+                                                    >
+                                                        <RotateCcw className="size-3" />
+                                                        Retry
+                                                    </Button>
+                                                )}
+                                                {isConflict && (
+                                                    <Button
+                                                        type="button"
+                                                        variant="destructive"
+                                                        size="xs"
+                                                        disabled={
+                                                            busyItemId ===
+                                                            item.id
+                                                        }
+                                                        onClick={() =>
+                                                            void handleResolveConflict(
+                                                                item.id,
+                                                            )
+                                                        }
+                                                    >
+                                                        Accept Server State
+                                                        &amp; Resolve
+                                                    </Button>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                                            <span>
+                                                Key: {item.idempotencyKey}
+                                            </span>
+                                            <span>
+                                                Retries: {item.retryCount}
                                             </span>
                                         </div>
-                                        <span className="text-xs text-muted-foreground">
-                                            {formatTimestamp(item.createdAt)}
-                                        </span>
+
+                                        {item.lastError && (
+                                            <p
+                                                className={cn(
+                                                    'mt-2 rounded-md border px-2.5 py-1.5 text-xs',
+                                                    isConflict
+                                                        ? 'border-red-600/20 bg-status-danger text-status-danger-foreground dark:border-red-400/25'
+                                                        : 'border-amber-600/25 bg-status-warning text-status-warning-foreground dark:border-amber-400/30',
+                                                )}
+                                            >
+                                                {item.lastError}
+                                            </p>
+                                        )}
+
+                                        {isConflict && conflictInfo ? (
+                                            <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                                                <div className="space-y-1">
+                                                    <p className="text-[11px] font-semibold text-muted-foreground uppercase">
+                                                        Local Queued Mutation
+                                                    </p>
+                                                    <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
+                                                        {formatJsonPreview(
+                                                            item.payloadJson,
+                                                        )}
+                                                    </pre>
+                                                </div>
+                                                <div className="space-y-1">
+                                                    <p className="text-[11px] font-semibold text-muted-foreground uppercase">
+                                                        Server Authoritative
+                                                        State
+                                                    </p>
+                                                    {conflictInfo.remainingBalanceCentavos !==
+                                                        null && (
+                                                        <div className="mb-1.5 flex flex-wrap gap-2 text-xs">
+                                                            {conflictInfo.confirmedPaidCentavos !==
+                                                                null && (
+                                                                <Badge variant="tagAccent">
+                                                                    Paid:{' '}
+                                                                    {formatPhpCentavos(
+                                                                        conflictInfo.confirmedPaidCentavos,
+                                                                    )}
+                                                                </Badge>
+                                                            )}
+                                                            <Badge variant="tagWarning">
+                                                                Remaining:{' '}
+                                                                {formatPhpCentavos(
+                                                                    conflictInfo.remainingBalanceCentavos,
+                                                                )}
+                                                            </Badge>
+                                                        </div>
+                                                    )}
+                                                    <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
+                                                        {conflictInfo.serverRecordJson ??
+                                                            'No server snapshot provided.'}
+                                                    </pre>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <pre className="mt-2 overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
+                                                {formatJsonPreview(
+                                                    item.payloadJson,
+                                                )}
+                                            </pre>
+                                        )}
                                     </div>
-
-                                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
-                                        <span>Key: {item.idempotencyKey}</span>
-                                        <span>Retries: {item.retryCount}</span>
-                                    </div>
-
-                                    {item.lastError && (
-                                        <p className="mt-2 rounded-md border border-amber-600/25 bg-status-warning px-2.5 py-1.5 text-xs text-status-warning-foreground">
-                                            {item.lastError}
-                                        </p>
-                                    )}
-
-                                    <pre className="mt-2 overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
-                                        {formatJsonPreview(item.payloadJson)}
-                                    </pre>
-                                </div>
-                            ))}
+                                );
+                            })}
                         </div>
                     )}
                 </CardContent>

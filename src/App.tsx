@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 
 import { FrontDeskShell } from '@/components/layout/front-desk-shell';
 import { ThemeProvider } from '@/components/theme-provider';
+import { runBidirectionalSync, verifySessionSilently } from '@/lib/sync-engine';
 import { ClientsPage } from '@/pages/clients-page';
 import { FrontDeskPage } from '@/pages/front-desk-page';
 import { LoginPage } from '@/pages/login-page';
@@ -28,16 +29,23 @@ function AppRoutes() {
         bootstrapLoaded,
         bootstrapError,
         hasSession,
+        isOnline,
+        authExpired,
         refreshBootstrap,
         setOnline,
     } = useSyncStore();
+
+    const verifiedOnBootRef = useRef(false);
 
     useEffect(() => {
         void refreshBootstrap();
     }, [refreshBootstrap]);
 
     useEffect(() => {
-        const handleOnline = () => setOnline(true);
+        const handleOnline = () => {
+            setOnline(true);
+            void runBidirectionalSync(queryClient);
+        };
         const handleOffline = () => setOnline(false);
 
         window.addEventListener('online', handleOnline);
@@ -48,6 +56,33 @@ function AppRoutes() {
             window.removeEventListener('offline', handleOffline);
         };
     }, [setOnline]);
+
+    // Silent session validation & initial sync on startup (supports offline relaunch).
+    useEffect(() => {
+        if (
+            !bootstrapLoaded ||
+            !hasSession ||
+            !isOnline ||
+            verifiedOnBootRef.current
+        ) {
+            return;
+        }
+        verifiedOnBootRef.current = true;
+        void verifySessionSilently(queryClient);
+    }, [bootstrapLoaded, hasSession, isOnline]);
+
+    // Gentle 60-second background sync while online & authenticated.
+    useEffect(() => {
+        if (!bootstrapLoaded || !hasSession || !isOnline || authExpired) {
+            return;
+        }
+
+        const interval = window.setInterval(() => {
+            void runBidirectionalSync(queryClient);
+        }, 60_000);
+
+        return () => window.clearInterval(interval);
+    }, [bootstrapLoaded, hasSession, isOnline, authExpired]);
 
     if (!bootstrapLoaded) {
         return (
@@ -78,7 +113,11 @@ function AppRoutes() {
             <Route
                 path="/login"
                 element={
-                    hasSession ? <Navigate to="/" replace /> : <LoginPage />
+                    hasSession && !authExpired ? (
+                        <Navigate to="/" replace />
+                    ) : (
+                        <LoginPage />
+                    )
                 }
             />
             <Route
