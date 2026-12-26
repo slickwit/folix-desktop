@@ -12,8 +12,8 @@ import {
     Users,
     X,
 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -49,12 +49,21 @@ import type { ClientRecord } from '@/types/folix';
 
 export function ClientsPage() {
     const queryClient = useQueryClient();
+    const [searchParams, setSearchParams] = useSearchParams();
     const { labels, currency } = useTerminology();
 
     const [search, setSearch] = useState('');
     const [selectedClientId, setSelectedClientId] = useState<string | null>(
         null,
     );
+
+    useEffect(() => {
+        const paramClientId = searchParams.get('clientId');
+        if (paramClientId) {
+            setSelectedClientId(paramClientId);
+            setSearchParams({}, { replace: true });
+        }
+    }, [searchParams, setSearchParams]);
     const [dialogOpen, setDialogOpen] = useState(false);
     const [editingClient, setEditingClient] = useState<ClientRecord | null>(
         null,
@@ -156,8 +165,8 @@ export function ClientsPage() {
                         {labels.clients}
                     </h2>
                     <p className="text-sm text-muted-foreground">
-                        Instant offline directory search and quick-create backed
-                        by SQLite.
+                        Instant directory search and quick-create — works even
+                        offline.
                     </p>
                 </div>
 
@@ -366,7 +375,7 @@ export function ClientsPage() {
                                         to={`/records?clientId=${encodeURIComponent(selectedClientId)}`}
                                     >
                                         <ClipboardList className="size-3.5" />
-                                        Log Service
+                                        Log {labels.serviceRecord}
                                     </Link>
                                 </Button>
                                 <Button asChild variant="outline" size="sm">
@@ -490,7 +499,8 @@ export function ClientsPage() {
                                 : `New ${labels.client}`}
                         </DialogTitle>
                         <DialogDescription>
-                            Writes directly to local SQLite and queues for sync.
+                            Saves locally right away and syncs automatically
+                            when online.
                         </DialogDescription>
                     </DialogHeader>
 

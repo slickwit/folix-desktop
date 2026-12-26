@@ -141,7 +141,7 @@ export function LoginPage() {
                     <AppLogo title="Folix Desktop" subtitle="Front Desk App" />
                     <Badge variant="tagAccent">
                         <Server className="size-3" />
-                        Offline-first SQLite Workspace
+                        Offline-Ready Front Desk
                     </Badge>
                 </div>
 

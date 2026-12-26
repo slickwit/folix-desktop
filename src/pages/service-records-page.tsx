@@ -260,8 +260,7 @@ export function ServiceRecordsPage() {
                             Visit History ({records.length})
                         </CardTitle>
                         <CardDescription>
-                            Authoritative centavo totals recalculated on server
-                            sync.
+                            Exact totals verified automatically on sync.
                         </CardDescription>
                     </div>
                     <div className="relative w-full sm:w-64">

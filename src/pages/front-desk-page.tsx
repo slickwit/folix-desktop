@@ -11,8 +11,8 @@ import {
     UserPlus,
     XCircle,
 } from 'lucide-react';
-import { useMemo, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -121,6 +121,7 @@ const SELECT_CLASS =
 
 export function FrontDeskPage() {
     const queryClient = useQueryClient();
+    const [searchParams, setSearchParams] = useSearchParams();
     const { labels } = useTerminology();
     const workspaceQuery = useWorkspaceSnapshot();
     const providers = workspaceQuery.data?.providers ?? [];
@@ -202,6 +203,15 @@ export function FrontDeskPage() {
         resetDialog('walk_in');
         setDialogOpen(true);
     }
+
+    useEffect(() => {
+        if (searchParams.get('newAppointment') === '1') {
+            resetDialog('walk_in');
+            setDialogOpen(true);
+            setSearchParams({}, { replace: true });
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [searchParams, setSearchParams]);
 
     function handleServiceSelect(nextServiceId: string) {
         setServiceId(nextServiceId);
@@ -305,8 +315,7 @@ export function FrontDeskPage() {
                         Front Desk Queue
                     </h2>
                     <p className="text-sm text-muted-foreground">
-                        Today&apos;s schedule and walk-ins backed by local
-                        SQLite.
+                        Today&apos;s schedule and walk-ins — works even offline.
                     </p>
                 </div>
 
@@ -535,7 +544,7 @@ export function FrontDeskPage() {
                                                     to={`/records?clientId=${encodeURIComponent(appt.clientId)}&appointmentId=${encodeURIComponent(appt.id)}`}
                                                 >
                                                     <ClipboardList className="size-3" />
-                                                    Log Service
+                                                    Log {labels.serviceRecord}
                                                 </Link>
                                             </Button>
 
@@ -599,8 +608,8 @@ export function FrontDeskPage() {
                     <DialogHeader>
                         <DialogTitle>New Appointment / Walk-In</DialogTitle>
                         <DialogDescription>
-                            Saves immediately to local SQLite and queues for
-                            sync.
+                            Saves locally right away and syncs automatically
+                            when online.
                         </DialogDescription>
                     </DialogHeader>
 
