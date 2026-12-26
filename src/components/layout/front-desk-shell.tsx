@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import {
     AlertTriangle,
+    ArrowDownCircle,
     CalendarClock,
     ChevronLeft,
     ChevronRight,
@@ -19,6 +20,7 @@ import {
     Users,
     Wifi,
     WifiOff,
+    X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type ComponentType } from 'react';
 import {
@@ -50,6 +52,7 @@ import { openExternalUrl } from '@/lib/tauri-db';
 import { cn } from '@/lib/utils';
 import { useSyncStore } from '@/stores/sync-store';
 import { toast } from '@/stores/toast-store';
+import { useUpdaterStore } from '@/stores/updater-store';
 
 type NavItem = {
     to: string;
@@ -78,7 +81,6 @@ export function FrontDeskShell() {
     const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
     const [paletteOpen, setPaletteOpen] = useState(false);
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
-    const [blockingSync, setBlockingSync] = useState(false);
 
     const location = useLocation();
     const navigate = useNavigate();
@@ -89,6 +91,7 @@ export function FrontDeskShell() {
     const {
         isOnline,
         isSyncing,
+        isBlockingSync: blockingSync,
         authExpired,
         apiBaseUrl,
         userProfile,
@@ -96,8 +99,16 @@ export function FrontDeskShell() {
         failedCount,
         conflictCount,
         syncStatusMessage,
+        setBlockingSync,
         signOut,
     } = useSyncStore();
+
+    const {
+        status: updaterStatus,
+        availableVersion: updateVersion,
+        bannerDismissed: updateBannerDismissed,
+        dismissBanner: dismissUpdateBanner,
+    } = useUpdaterStore();
 
     const triggerBlockingSync = useCallback(async () => {
         if (!isOnline) {
@@ -122,7 +133,7 @@ export function FrontDeskShell() {
         } finally {
             setBlockingSync(false);
         }
-    }, [isOnline, authExpired, navigate, queryClient]);
+    }, [isOnline, authExpired, navigate, queryClient, setBlockingSync]);
 
     // Global Front-Desk keyboard shortcuts (paused in inputs and during blocking sync).
     useEffect(() => {
@@ -575,6 +586,38 @@ export function FrontDeskShell() {
                         </Button>
                     </div>
                 )}
+
+                {updaterStatus === 'available' &&
+                    updateVersion &&
+                    !updateBannerDismissed &&
+                    !location.pathname.startsWith('/device') && (
+                        <div className="no-print flex flex-wrap items-center justify-between gap-3 border-b border-emerald-600/25 bg-status-success px-5 py-2 text-xs text-status-success-foreground dark:border-emerald-400/30">
+                            <div className="flex items-center gap-2">
+                                <ArrowDownCircle className="size-4 shrink-0" />
+                                <span>
+                                    Folix Desktop{' '}
+                                    <span className="font-mono font-semibold">
+                                        v{updateVersion}
+                                    </span>{' '}
+                                    is available.
+                                </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                                <Button asChild size="xs" variant="outline">
+                                    <Link to="/device">View Update</Link>
+                                </Button>
+                                <Button
+                                    type="button"
+                                    size="icon-sm"
+                                    variant="ghost"
+                                    onClick={dismissUpdateBanner}
+                                    aria-label="Dismiss update banner"
+                                >
+                                    <X className="size-3.5" />
+                                </Button>
+                            </div>
+                        </div>
+                    )}
 
                 <main className="flex-1 overflow-y-auto p-6">
                     <div className="mx-auto w-full max-w-6xl">

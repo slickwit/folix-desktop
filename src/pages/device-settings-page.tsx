@@ -1,14 +1,18 @@
-import { save } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+    AlertTriangle,
+    ArrowDownCircle,
     Check,
     Copy,
     Database,
     Download,
+    Loader2,
     Printer,
     RefreshCw,
     Save,
     ShieldCheck,
+    Upload,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 
@@ -21,6 +25,14 @@ import {
     CardHeader,
     CardTitle,
 } from '@/components/ui/card';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogFooter,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -33,6 +45,7 @@ import {
     getDeviceSettings,
     getSupportDiagnostics,
     isTauriRuntime,
+    restoreLocalBackup,
     saveDeviceSettings,
 } from '@/lib/tauri-db';
 import {
@@ -40,8 +53,11 @@ import {
     printReceiptSilent,
     resolvePrinterTarget,
 } from '@/lib/thermal-printer';
+import { checkForAppUpdate, downloadAndInstallUpdate } from '@/lib/updater';
 import { cn } from '@/lib/utils';
+import { useSyncStore } from '@/stores/sync-store';
 import { toast } from '@/stores/toast-store';
+import { useUpdaterStore } from '@/stores/updater-store';
 import {
     DEFAULT_DEVICE_SETTINGS,
     type DeviceSettings,
@@ -84,7 +100,22 @@ export function DeviceSettingsPage() {
     const [saving, setSaving] = useState(false);
     const [testingPrint, setTestingPrint] = useState(false);
     const [exporting, setExporting] = useState(false);
+    const [restoring, setRestoring] = useState(false);
+    const [restoreSourcePath, setRestoreSourcePath] = useState<string | null>(
+        null,
+    );
     const [copiedDiag, setCopiedDiag] = useState(false);
+
+    const {
+        isOnline,
+        isBlockingSync,
+        pendingCount,
+        failedCount,
+        conflictCount,
+        refreshBootstrap,
+    } = useSyncStore();
+    const updater = useUpdaterStore();
+    const totalUnsynced = pendingCount + failedCount + conflictCount;
 
     const settingsQuery = useQuery({
         queryKey: ['device-settings'],
@@ -201,6 +232,48 @@ export function DeviceSettingsPage() {
             );
         } finally {
             setExporting(false);
+        }
+    }
+
+    async function handleChooseRestoreFile() {
+        if (!isTauriRuntime()) {
+            toast.info(
+                'Desktop app required',
+                'Backup restore is available inside the installed Folix Desktop app.',
+            );
+            return;
+        }
+        const selected = await open({
+            multiple: false,
+            filters: [{ name: 'SQLite Database', extensions: ['db'] }],
+        });
+        if (!selected || Array.isArray(selected)) {
+            return;
+        }
+        setRestoreSourcePath(selected);
+    }
+
+    async function handleConfirmRestore() {
+        if (!restoreSourcePath) {
+            return;
+        }
+        setRestoring(true);
+        try {
+            const result = await restoreLocalBackup(restoreSourcePath);
+            setRestoreSourcePath(null);
+            await queryClient.invalidateQueries();
+            await refreshBootstrap();
+            toast.success(
+                'Database restored',
+                `Safety backup saved to ${result.safetyBackupPath}`,
+            );
+        } catch (err) {
+            toast.error(
+                'Restore failed',
+                err instanceof Error ? err.message : String(err),
+            );
+        } finally {
+            setRestoring(false);
         }
     }
 
@@ -512,25 +585,42 @@ export function DeviceSettingsPage() {
                     <CardHeader>
                         <CardTitle className="flex items-center gap-2 text-base">
                             <Database className="size-4 text-primary" />
-                            Local Database Backup
+                            Local Database Backup &amp; Restore
                         </CardTitle>
                         <CardDescription>
-                            Export a safe, consistent snapshot of your offline
-                            data to another folder or drive.
+                            Export a consistent snapshot or restore from a
+                            previous Folix Desktop backup file.
                         </CardDescription>
                     </CardHeader>
-                    <CardContent>
-                        <Button
-                            type="button"
-                            variant="outline"
-                            disabled={exporting}
-                            onClick={() => void handleExportBackup()}
-                        >
-                            <Download className="size-4" />
-                            {exporting
-                                ? 'Exporting...'
-                                : 'Export Local Backup (.db)'}
-                        </Button>
+                    <CardContent className="space-y-3">
+                        <div className="flex flex-wrap gap-2">
+                            <Button
+                                type="button"
+                                variant="outline"
+                                disabled={exporting || restoring}
+                                onClick={() => void handleExportBackup()}
+                            >
+                                <Download className="size-4" />
+                                {exporting
+                                    ? 'Exporting...'
+                                    : 'Export Local Backup (.db)'}
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                disabled={
+                                    exporting || restoring || isBlockingSync
+                                }
+                                onClick={() => void handleChooseRestoreFile()}
+                            >
+                                <Upload className="size-4" />
+                                Restore Local Backup (.db)
+                            </Button>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                            Restoring verifies file integrity and automatically
+                            creates a safety backup before replacing local data.
+                        </p>
                     </CardContent>
                 </Card>
 
@@ -633,6 +723,192 @@ export function DeviceSettingsPage() {
                     </CardContent>
                 </Card>
             </div>
+
+            <Card>
+                <CardHeader>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <CardTitle className="flex items-center gap-2 text-base">
+                            <ArrowDownCircle className="size-4 text-primary" />
+                            App Updates
+                        </CardTitle>
+                        <Badge variant="tag" className="font-mono">
+                            Current: v{diagnostics?.appVersion ?? '—'}
+                        </Badge>
+                    </div>
+                    <CardDescription>
+                        Check for signed Folix Desktop releases and install
+                        updates without losing local records.
+                    </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                            type="button"
+                            variant="outline"
+                            disabled={
+                                !isOnline ||
+                                isBlockingSync ||
+                                updater.status === 'checking' ||
+                                updater.status === 'downloading' ||
+                                updater.status === 'installing'
+                            }
+                            onClick={() => void checkForAppUpdate()}
+                        >
+                            {updater.status === 'checking' ? (
+                                <Loader2 className="size-4 animate-spin" />
+                            ) : (
+                                <RefreshCw className="size-4" />
+                            )}
+                            {updater.status === 'checking'
+                                ? 'Checking...'
+                                : 'Check for Updates'}
+                        </Button>
+
+                        {updater.status === 'available' && (
+                            <Button
+                                type="button"
+                                disabled={isBlockingSync}
+                                onClick={() => void downloadAndInstallUpdate()}
+                            >
+                                <ArrowDownCircle className="size-4" />
+                                Download &amp; Restart (v
+                                {updater.availableVersion})
+                            </Button>
+                        )}
+                    </div>
+
+                    {updater.status === 'available' && totalUnsynced > 0 && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-600/25 bg-status-warning px-3 py-2 text-xs text-status-warning-foreground">
+                            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                            <span>
+                                You have {totalUnsynced} unsynced item
+                                {totalUnsynced === 1 ? '' : 's'}. We recommend
+                                syncing first before downloading and restarting.
+                            </span>
+                        </div>
+                    )}
+
+                    {(updater.status === 'downloading' ||
+                        updater.status === 'installing') && (
+                        <div className="space-y-1.5">
+                            <div className="flex justify-between text-xs text-muted-foreground">
+                                <span>
+                                    {updater.status === 'installing'
+                                        ? 'Installing update and restarting...'
+                                        : `Downloading v${updater.availableVersion ?? ''}...`}
+                                </span>
+                                <span className="font-mono tabular-nums">
+                                    {updater.downloadProgress}%
+                                </span>
+                            </div>
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                                <div
+                                    className="h-full bg-primary transition-[width] duration-200"
+                                    style={{
+                                        width: `${updater.downloadProgress}%`,
+                                    }}
+                                />
+                            </div>
+                        </div>
+                    )}
+
+                    {updater.message &&
+                        updater.status !== 'downloading' &&
+                        updater.status !== 'installing' && (
+                            <p
+                                className={cn(
+                                    'rounded-lg border px-3 py-2 text-xs',
+                                    updater.status === 'available' ||
+                                        updater.status === 'up_to_date'
+                                        ? 'border-emerald-600/25 bg-status-success text-status-success-foreground'
+                                        : updater.status === 'error'
+                                          ? 'border-red-600/20 bg-status-danger text-status-danger-foreground'
+                                          : 'border-border bg-muted/40 text-muted-foreground',
+                                )}
+                            >
+                                {updater.message}
+                            </p>
+                        )}
+
+                    {updater.status === 'available' && updater.releaseNotes && (
+                        <div className="rounded-lg border border-border bg-muted/30 p-3">
+                            <p className="mb-1 text-[11px] font-semibold uppercase text-muted-foreground">
+                                Release Notes — v{updater.availableVersion}
+                            </p>
+                            <p className="text-xs whitespace-pre-wrap text-foreground">
+                                {updater.releaseNotes}
+                            </p>
+                        </div>
+                    )}
+                </CardContent>
+            </Card>
+
+            <Dialog
+                open={Boolean(restoreSourcePath)}
+                onOpenChange={(isOpen) => {
+                    if (!isOpen && !restoring) {
+                        setRestoreSourcePath(null);
+                    }
+                }}
+            >
+                <DialogContent className="sm:max-w-md">
+                    <DialogHeader>
+                        <DialogTitle>Restore Local Backup?</DialogTitle>
+                        <DialogDescription>
+                            This will verify the selected SQLite file, save a
+                            safety backup of your current data inside the app
+                            backups folder, and replace your local database.
+                        </DialogDescription>
+                    </DialogHeader>
+
+                    <div className="space-y-3 text-xs">
+                        <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 font-mono text-[11px] break-all">
+                            {restoreSourcePath}
+                        </div>
+
+                        {totalUnsynced > 0 && (
+                            <div className="flex items-start gap-2 rounded-lg border border-red-600/25 bg-status-danger px-3 py-2 text-status-danger-foreground">
+                                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                                <span>
+                                    Warning: You have{' '}
+                                    <strong>{totalUnsynced}</strong> unsynced
+                                    item{totalUnsynced === 1 ? '' : 's'} (
+                                    {pendingCount} pending, {failedCount}{' '}
+                                    failed, {conflictCount} conflict
+                                    {conflictCount === 1 ? '' : 's'}). Restoring
+                                    will overwrite these local changes.
+                                </span>
+                            </div>
+                        )}
+                    </div>
+
+                    <DialogFooter>
+                        <Button
+                            type="button"
+                            variant="outline"
+                            disabled={restoring}
+                            onClick={() => setRestoreSourcePath(null)}
+                        >
+                            Cancel
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="destructive"
+                            disabled={restoring}
+                            onClick={() => void handleConfirmRestore()}
+                        >
+                            {restoring ? (
+                                <>
+                                    <Loader2 className="size-4 animate-spin" />
+                                    Restoring...
+                                </>
+                            ) : (
+                                'Confirm Restore'
+                            )}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </div>
     );
 }

@@ -28,6 +28,7 @@ function parseUserProfile(json: string | null): CachedUserProfile | null {
 type SyncStoreState = {
     isOnline: boolean;
     isSyncing: boolean;
+    isBlockingSync: boolean;
     authExpired: boolean;
     bootstrapLoaded: boolean;
     bootstrapError: string | null;
@@ -45,6 +46,7 @@ type SyncStoreState = {
 
     setOnline: (online: boolean) => void;
     setSyncing: (syncing: boolean) => void;
+    setBlockingSync: (blocking: boolean) => void;
     setAuthExpired: (expired: boolean) => void;
     setLastSyncError: (error: string | null) => void;
     setSyncStatusMessage: (message: string | null) => void;
@@ -58,6 +60,7 @@ type SyncStoreState = {
 export const useSyncStore = create<SyncStoreState>((set, get) => ({
     isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
     isSyncing: false,
+    isBlockingSync: false,
     authExpired: false,
     bootstrapLoaded: false,
     bootstrapError: null,
@@ -77,6 +80,7 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
 
     setOnline: (online) => set({ isOnline: online }),
     setSyncing: (syncing) => set({ isSyncing: syncing }),
+    setBlockingSync: (blocking) => set({ isBlockingSync: blocking }),
     setAuthExpired: (expired) => set({ authExpired: expired }),
     setLastSyncError: (error) => set({ lastSyncError: error }),
     setSyncStatusMessage: (message) => set({ syncStatusMessage: message }),
