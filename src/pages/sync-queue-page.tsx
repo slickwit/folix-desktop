@@ -1,0 +1,441 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+    Check,
+    Copy,
+    Database,
+    FlaskConical,
+    RefreshCw,
+    Save,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
+
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+    Card,
+    CardContent,
+    CardDescription,
+    CardHeader,
+    CardTitle,
+} from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
+    enqueueOutboxItem,
+    getAppBootstrapState,
+    isTauriRuntime,
+    listOutboxItems,
+} from '@/lib/tauri-db';
+import { cn } from '@/lib/utils';
+import { useSyncStore } from '@/stores/sync-store';
+
+type FilterTab = 'all' | 'pending' | 'failed' | 'conflict';
+
+const FILTER_TABS: { value: FilterTab; label: string }[] = [
+    { value: 'all', label: 'All' },
+    { value: 'pending', label: 'Pending' },
+    { value: 'failed', label: 'Failed' },
+    { value: 'conflict', label: 'Conflict' },
+];
+
+function statusBadgeVariant(status: string) {
+    switch (status) {
+        case 'synced':
+            return 'success' as const;
+        case 'pending':
+            return 'info' as const;
+        case 'failed':
+            return 'warning' as const;
+        case 'conflict':
+            return 'danger' as const;
+        default:
+            return 'secondary' as const;
+    }
+}
+
+function formatJsonPreview(raw: string): string {
+    try {
+        return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+        return raw;
+    }
+}
+
+function formatTimestamp(iso: string | null): string {
+    if (!iso) {
+        return 'Never synced';
+    }
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) {
+        return iso;
+    }
+    return parsed.toLocaleString();
+}
+
+export function SyncQueuePage() {
+    const queryClient = useQueryClient();
+    const { hydrateFromBootstrap, updateApiBaseUrl } = useSyncStore();
+
+    const [filter, setFilter] = useState<FilterTab>('all');
+    const [copied, setCopied] = useState(false);
+    const [serverInput, setServerInput] = useState('');
+    const [savingUrl, setSavingUrl] = useState(false);
+    const [urlSavedNotice, setUrlSavedNotice] = useState<string | null>(null);
+    const [enqueueing, setEnqueueing] = useState(false);
+
+    const bootstrapQuery = useQuery({
+        queryKey: ['app-bootstrap'],
+        queryFn: getAppBootstrapState,
+    });
+
+    const outboxQuery = useQuery({
+        queryKey: ['sync-outbox', filter],
+        queryFn: () => listOutboxItems(filter === 'all' ? undefined : filter),
+    });
+
+    useEffect(() => {
+        if (bootstrapQuery.data) {
+            hydrateFromBootstrap(bootstrapQuery.data);
+            setServerInput(bootstrapQuery.data.apiBaseUrl);
+        }
+    }, [bootstrapQuery.data, hydrateFromBootstrap]);
+
+    const bootstrap = bootstrapQuery.data;
+    const outboxItems = outboxQuery.data ?? [];
+
+    async function handleCopyDeviceId() {
+        if (!bootstrap?.deviceId) {
+            return;
+        }
+        await navigator.clipboard.writeText(bootstrap.deviceId);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1800);
+    }
+
+    async function handleSaveUrl() {
+        setSavingUrl(true);
+        setUrlSavedNotice(null);
+        try {
+            const saved = await updateApiBaseUrl(serverInput);
+            setServerInput(saved);
+            setUrlSavedNotice('Server URL saved to SQLite.');
+            await queryClient.invalidateQueries({
+                queryKey: ['app-bootstrap'],
+            });
+            window.setTimeout(() => setUrlSavedNotice(null), 2500);
+        } catch (err) {
+            setUrlSavedNotice(
+                err instanceof Error ? err.message : 'Failed to save URL.',
+            );
+        } finally {
+            setSavingUrl(false);
+        }
+    }
+
+    async function handleRefresh() {
+        await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['app-bootstrap'] }),
+            queryClient.invalidateQueries({ queryKey: ['sync-outbox'] }),
+        ]);
+    }
+
+    async function handleEnqueueTestMutation() {
+        setEnqueueing(true);
+        try {
+            const entityId = `test-client-${Date.now()}`;
+            await enqueueOutboxItem({
+                entityType: 'client',
+                entityId,
+                action: 'upsert',
+                payloadJson: JSON.stringify({
+                    id: entityId,
+                    fullName: 'Maria Santos (Sample)',
+                    phone: '0917-555-0100',
+                    source: 'folix-desktop-phase1-smoke-test',
+                }),
+            });
+            await handleRefresh();
+        } finally {
+            setEnqueueing(false);
+        }
+    }
+
+    return (
+        <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                    <h2 className="text-xl font-semibold tracking-tight">
+                        Sync Queue Inspector
+                    </h2>
+                    <p className="text-sm text-muted-foreground">
+                        Live view reading directly from{' '}
+                        <span className="font-mono text-xs">
+                            folix-desktop.db
+                        </span>{' '}
+                        {isTauriRuntime() ? (
+                            <Badge variant="tagAccent" className="ml-1">
+                                SQLite (Rust IPC)
+                            </Badge>
+                        ) : (
+                            <Badge variant="tagWarning" className="ml-1">
+                                Browser Preview Fallback
+                            </Badge>
+                        )}
+                    </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                    {import.meta.env.DEV && (
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={enqueueing}
+                            onClick={() => void handleEnqueueTestMutation()}
+                        >
+                            <FlaskConical className="size-3.5" />
+                            Enqueue Test Mutation
+                        </Button>
+                    )}
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void handleRefresh()}
+                    >
+                        <RefreshCw
+                            className={cn(
+                                'size-3.5',
+                                (bootstrapQuery.isFetching ||
+                                    outboxQuery.isFetching) &&
+                                    'animate-spin',
+                            )}
+                        />
+                        Refresh
+                    </Button>
+                </div>
+            </div>
+
+            <div className="grid gap-4 lg:grid-cols-2">
+                <Card>
+                    <CardHeader className="pb-3">
+                        <CardTitle className="flex items-center gap-2 text-base">
+                            <Database className="size-4 text-primary" />
+                            Device &amp; Sync Metadata
+                        </CardTitle>
+                        <CardDescription>
+                            Persisted in local `app_meta` table.
+                        </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-4">
+                        <div className="space-y-1">
+                            <Label className="text-xs text-muted-foreground">
+                                Device UUID
+                            </Label>
+                            <div className="flex items-center gap-2">
+                                <code className="flex-1 truncate rounded-lg border border-border bg-muted/50 px-3 py-1.5 font-mono text-xs">
+                                    {bootstrap?.deviceId ?? 'Loading...'}
+                                </code>
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon-sm"
+                                    onClick={() => void handleCopyDeviceId()}
+                                    aria-label="Copy device ID"
+                                >
+                                    {copied ? (
+                                        <Check className="size-3.5 text-primary" />
+                                    ) : (
+                                        <Copy className="size-3.5" />
+                                    )}
+                                </Button>
+                            </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <Label
+                                htmlFor="sync-api-base-url"
+                                className="text-xs text-muted-foreground"
+                            >
+                                API Base URL
+                            </Label>
+                            <div className="flex items-center gap-2">
+                                <Input
+                                    id="sync-api-base-url"
+                                    value={serverInput}
+                                    onChange={(e) =>
+                                        setServerInput(e.target.value)
+                                    }
+                                    placeholder="https://app.folix.ph"
+                                    className="font-mono text-xs"
+                                />
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={savingUrl || !serverInput.trim()}
+                                    onClick={() => void handleSaveUrl()}
+                                >
+                                    <Save className="size-3.5" />
+                                    Save
+                                </Button>
+                            </div>
+                            {urlSavedNotice && (
+                                <p className="text-xs text-muted-foreground">
+                                    {urlSavedNotice}
+                                </p>
+                            )}
+                        </div>
+
+                        <div className="flex items-center justify-between border-t border-border pt-3 text-xs">
+                            <span className="text-muted-foreground">
+                                Last Synced
+                            </span>
+                            <span className="font-medium text-foreground">
+                                {formatTimestamp(
+                                    bootstrap?.lastSyncedAt ?? null,
+                                )}
+                            </span>
+                        </div>
+                    </CardContent>
+                </Card>
+
+                <Card>
+                    <CardHeader className="pb-3">
+                        <CardTitle className="text-base">
+                            Outbox Summary
+                        </CardTitle>
+                        <CardDescription>
+                            Live counts aggregated from `sync_outbox`.
+                        </CardDescription>
+                    </CardHeader>
+                    <CardContent className="grid grid-cols-3 gap-3">
+                        <div className="rounded-xl border border-sky-600/20 bg-status-info p-4 dark:border-sky-400/25">
+                            <p className="text-xs font-medium text-status-info-foreground">
+                                Pending
+                            </p>
+                            <p className="mt-1 font-mono text-2xl font-bold text-status-info-foreground">
+                                {bootstrap?.pendingOutboxCount ?? 0}
+                            </p>
+                        </div>
+                        <div className="rounded-xl border border-amber-600/25 bg-status-warning p-4 dark:border-amber-400/25">
+                            <p className="text-xs font-medium text-status-warning-foreground">
+                                Failed
+                            </p>
+                            <p className="mt-1 font-mono text-2xl font-bold text-status-warning-foreground">
+                                {bootstrap?.failedOutboxCount ?? 0}
+                            </p>
+                        </div>
+                        <div className="rounded-xl border border-red-600/20 bg-status-danger p-4 dark:border-red-400/25">
+                            <p className="text-xs font-medium text-status-danger-foreground">
+                                Conflicts
+                            </p>
+                            <p className="mt-1 font-mono text-2xl font-bold text-status-danger-foreground">
+                                {bootstrap?.conflictOutboxCount ?? 0}
+                            </p>
+                        </div>
+                    </CardContent>
+                </Card>
+            </div>
+
+            <Card>
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <CardTitle className="text-base">
+                            Queued Mutations (`sync_outbox`)
+                        </CardTitle>
+                        <CardDescription>
+                            Append-only queue guaranteeing idempotent offline
+                            sync writes.
+                        </CardDescription>
+                    </div>
+                    <div className="flex items-center gap-1 rounded-lg border border-border bg-muted/50 p-1">
+                        {FILTER_TABS.map((tab) => (
+                            <Button
+                                key={tab.value}
+                                type="button"
+                                size="xs"
+                                variant={
+                                    filter === tab.value ? 'default' : 'ghost'
+                                }
+                                onClick={() => setFilter(tab.value)}
+                            >
+                                {tab.label}
+                            </Button>
+                        ))}
+                    </div>
+                </CardHeader>
+                <CardContent>
+                    {outboxQuery.isError ? (
+                        <div className="rounded-lg border border-red-600/20 bg-status-danger p-4 text-sm text-status-danger-foreground">
+                            Failed to load outbox items:{' '}
+                            {outboxQuery.error instanceof Error
+                                ? outboxQuery.error.message
+                                : 'Unknown error'}
+                        </div>
+                    ) : outboxItems.length === 0 ? (
+                        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-12 text-center">
+                            <Database className="mb-3 size-8 text-muted-foreground" />
+                            <p className="text-sm font-medium text-foreground">
+                                Outbox is empty
+                            </p>
+                            <p className="mt-1 max-w-md text-xs text-muted-foreground">
+                                {filter === 'all'
+                                    ? 'All local mutations are synced. Use "Enqueue Test Mutation" in dev mode to verify real SQLite outbox persistence.'
+                                    : `No ${filter} mutations in sync_outbox.`}
+                            </p>
+                        </div>
+                    ) : (
+                        <div className="space-y-3">
+                            {outboxItems.map((item) => (
+                                <div
+                                    key={item.id}
+                                    className="rounded-xl border border-border bg-background/60 p-4"
+                                >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <Badge
+                                                variant={statusBadgeVariant(
+                                                    item.status,
+                                                )}
+                                            >
+                                                {item.status}
+                                            </Badge>
+                                            <Badge variant="tag">
+                                                {item.entityType}
+                                            </Badge>
+                                            <Badge variant="tagAccent">
+                                                {item.action}
+                                            </Badge>
+                                            <span className="font-mono text-xs text-foreground">
+                                                {item.entityId}
+                                            </span>
+                                        </div>
+                                        <span className="text-xs text-muted-foreground">
+                                            {formatTimestamp(item.createdAt)}
+                                        </span>
+                                    </div>
+
+                                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                                        <span>Key: {item.idempotencyKey}</span>
+                                        <span>Retries: {item.retryCount}</span>
+                                    </div>
+
+                                    {item.lastError && (
+                                        <p className="mt-2 rounded-md border border-amber-600/25 bg-status-warning px-2.5 py-1.5 text-xs text-status-warning-foreground">
+                                            {item.lastError}
+                                        </p>
+                                    )}
+
+                                    <pre className="mt-2 overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
+                                        {formatJsonPreview(item.payloadJson)}
+                                    </pre>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </CardContent>
+            </Card>
+        </div>
+    );
+}

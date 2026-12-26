@@ -1,63 +1,115 @@
-import { useState } from 'react';
-import reactLogo from './assets/react.svg';
-import { invoke } from '@tauri-apps/api/core';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Loader2 } from 'lucide-react';
+import { useEffect } from 'react';
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
+
+import { FrontDeskShell } from '@/components/layout/front-desk-shell';
+import { ThemeProvider } from '@/components/theme-provider';
+import { ClientsPage } from '@/pages/clients-page';
+import { FrontDeskPage } from '@/pages/front-desk-page';
+import { LoginPage } from '@/pages/login-page';
+import { PaymentsPage } from '@/pages/payments-page';
+import { ServiceRecordsPage } from '@/pages/service-records-page';
+import { SyncQueuePage } from '@/pages/sync-queue-page';
+import { useSyncStore } from '@/stores/sync-store';
 import './App.css';
 
-function App() {
-    const [greetMsg, setGreetMsg] = useState('');
-    const [name, setName] = useState('');
+const queryClient = new QueryClient({
+    defaultOptions: {
+        queries: {
+            staleTime: 10_000,
+            retry: 1,
+        },
+    },
+});
 
-    async function greet() {
-        // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-        setGreetMsg(await invoke('greet', { name }));
+function AppRoutes() {
+    const {
+        bootstrapLoaded,
+        bootstrapError,
+        hasSession,
+        refreshBootstrap,
+        setOnline,
+    } = useSyncStore();
+
+    useEffect(() => {
+        void refreshBootstrap();
+    }, [refreshBootstrap]);
+
+    useEffect(() => {
+        const handleOnline = () => setOnline(true);
+        const handleOffline = () => setOnline(false);
+
+        window.addEventListener('online', handleOnline);
+        window.addEventListener('offline', handleOffline);
+
+        return () => {
+            window.removeEventListener('online', handleOnline);
+            window.removeEventListener('offline', handleOffline);
+        };
+    }, [setOnline]);
+
+    if (!bootstrapLoaded) {
+        return (
+            <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-background text-foreground">
+                <Loader2 className="size-6 animate-spin text-primary" />
+                <p className="text-sm text-muted-foreground">
+                    Initializing local SQLite workspace...
+                </p>
+            </div>
+        );
+    }
+
+    if (bootstrapError) {
+        return (
+            <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center text-foreground">
+                <p className="text-base font-semibold text-destructive">
+                    Local Database Error
+                </p>
+                <p className="max-w-md text-sm text-muted-foreground">
+                    {bootstrapError}
+                </p>
+            </div>
+        );
     }
 
     return (
-        <main className="container">
-            <h1>Welcome to Tauri + React</h1>
-
-            <div className="row">
-                <a href="https://vite.dev" target="_blank">
-                    <img
-                        src="/vite.svg"
-                        className="logo vite"
-                        alt="Vite logo"
-                    />
-                </a>
-                <a href="https://tauri.app" target="_blank">
-                    <img
-                        src="/tauri.svg"
-                        className="logo tauri"
-                        alt="Tauri logo"
-                    />
-                </a>
-                <a href="https://react.dev" target="_blank">
-                    <img
-                        src={reactLogo}
-                        className="logo react"
-                        alt="React logo"
-                    />
-                </a>
-            </div>
-            <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-            <form
-                className="row"
-                onSubmit={(e) => {
-                    e.preventDefault();
-                    greet();
-                }}
+        <Routes>
+            <Route
+                path="/login"
+                element={
+                    hasSession ? <Navigate to="/" replace /> : <LoginPage />
+                }
+            />
+            <Route
+                path="/"
+                element={
+                    hasSession ? (
+                        <FrontDeskShell />
+                    ) : (
+                        <Navigate to="/login" replace />
+                    )
+                }
             >
-                <input
-                    id="greet-input"
-                    onChange={(e) => setName(e.currentTarget.value)}
-                    placeholder="Enter a name..."
-                />
-                <button type="submit">Greet</button>
-            </form>
-            <p>{greetMsg}</p>
-        </main>
+                <Route index element={<FrontDeskPage />} />
+                <Route path="clients" element={<ClientsPage />} />
+                <Route path="records" element={<ServiceRecordsPage />} />
+                <Route path="payments" element={<PaymentsPage />} />
+                <Route path="sync" element={<SyncQueuePage />} />
+            </Route>
+            <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
     );
 }
 
-export default App;
+export default function App() {
+    return (
+        <ThemeProvider>
+            <QueryClientProvider client={queryClient}>
+                <HashRouter>
+                    <AppRoutes />
+                </HashRouter>
+            </QueryClientProvider>
+        </ThemeProvider>
+    );
+}
