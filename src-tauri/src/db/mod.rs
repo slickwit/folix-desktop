@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct DbState {
-    pub conn: Mutex<Connection>,
+    pub conn: Mutex<Option<Connection>>,
     pub db_path: PathBuf,
 }
 
@@ -22,7 +22,15 @@ pub fn init_db(app_data_dir: &Path) -> Result<(Connection, PathBuf), String> {
         .map_err(|err| format!("Failed to create app data directory: {err}"))?;
 
     let db_path = app_data_dir.join("folix-desktop.db");
-    let mut conn = Connection::open(&db_path)
+    let conn = open_and_initialize_db(&db_path)?;
+
+    Ok((conn, db_path))
+}
+
+/// Open a SQLite file at `db_path`, configure WAL pragmas, run pending
+/// migrations, migrate any legacy plaintext token, and ensure initial meta keys.
+pub fn open_and_initialize_db(db_path: &Path) -> Result<Connection, String> {
+    let mut conn = Connection::open(db_path)
         .map_err(|err| format!("Failed to open SQLite database: {err}"))?;
 
     configure_connection(&conn)?;
@@ -30,10 +38,10 @@ pub fn init_db(app_data_dir: &Path) -> Result<(Connection, PathBuf), String> {
     token_store::migrate_legacy_token_from_meta(&conn)?;
     queries::ensure_initial_meta(&conn)?;
 
-    Ok((conn, db_path))
+    Ok(conn)
 }
 
-fn configure_connection(conn: &Connection) -> Result<(), String> {
+pub fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;

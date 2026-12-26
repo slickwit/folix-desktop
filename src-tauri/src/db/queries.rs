@@ -1,13 +1,17 @@
-use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use chrono::{DateTime, Local, NaiveDate, Utc};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+use super::migrations;
 use super::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput, ClientDetail,
-    ClientRecord, EnqueueOutboxInput, OrganizationRecord, OutboxItem, PaymentRow, ProviderRecord,
+    ClientRecord, DailyCloseoutSummary, DiscountBreakdown, EnqueueOutboxInput, OrganizationRecord,
+    OutboxItem, PaymentMethodBreakdown, PaymentRow, ProviderRecord, RestoreBackupResult,
     ServiceCatalogRecord, ServiceRecordRow, SupportDiagnostics, WorkspaceSnapshot,
 };
+use super::open_and_initialize_db;
 use super::token_store;
 
 pub const META_DEVICE_ID: &str = "device_id";
@@ -894,6 +898,374 @@ pub fn get_client_detail(conn: &Connection, client_id: &str) -> Result<ClientDet
     })
 }
 
+fn matches_local_date(ts: &str, target_date: &str) -> bool {
+    let trimmed = ts.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.with_timezone(&Local).format("%Y-%m-%d").to_string() == target_date;
+    }
+    trimmed.len() >= 10 && &trimmed[..10] == target_date
+}
+
+/// Compute end-of-day front-desk closeout totals from local SQLite caches for
+/// a specific local calendar date (`YYYY-MM-DD`).
+pub fn get_daily_closeout_summary(
+    conn: &Connection,
+    date_iso: &str,
+) -> Result<DailyCloseoutSummary, String> {
+    let target = date_iso.trim();
+    if target.len() != 10 || NaiveDate::parse_from_str(target, "%Y-%m-%d").is_err() {
+        return Err("Date must be in YYYY-MM-DD format.".to_string());
+    }
+
+    let currency: String = conn
+        .query_row(
+            "SELECT default_currency FROM organization_cache LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or_else(|| "PHP".to_string());
+
+    let mut total_collected_centavos: i64 = 0;
+    let mut payment_count: i64 = 0;
+    let mut synced_payment_count: i64 = 0;
+    let mut pending_payment_count: i64 = 0;
+    let mut provisional_payment_count: i64 = 0;
+    let mut method_totals: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+
+    let mut pay_stmt = conn
+        .prepare(
+            "SELECT method, amount_centavos, paid_at, sync_state, official_receipt_no
+             FROM payments_cache
+             WHERE status != 'voided'",
+        )
+        .map_err(|err| format!("Failed preparing daily closeout payments query: {err}"))?;
+
+    let pay_rows = pay_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|err| format!("Failed querying daily closeout payments: {err}"))?;
+
+    for row in pay_rows {
+        let (method, amount, paid_at, sync_state, official_receipt_no) =
+            row.map_err(|err| format!("Failed reading closeout payment row: {err}"))?;
+        if !matches_local_date(&paid_at, target) {
+            continue;
+        }
+        total_collected_centavos += amount;
+        payment_count += 1;
+        if sync_state == "synced" {
+            synced_payment_count += 1;
+        } else {
+            pending_payment_count += 1;
+        }
+        if official_receipt_no
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            provisional_payment_count += 1;
+        }
+
+        let key = method.trim().to_lowercase();
+        let entry = method_totals.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += amount;
+    }
+
+    let method_order = ["cash", "gcash", "card", "bank_transfer", "hmo", "other"];
+    let mut by_method = Vec::new();
+    for key in method_order {
+        if let Some((count, total_centavos)) = method_totals.remove(key) {
+            by_method.push(PaymentMethodBreakdown {
+                method: key.to_string(),
+                count,
+                total_centavos,
+            });
+        }
+    }
+    for (method, (count, total_centavos)) in method_totals {
+        by_method.push(PaymentMethodBreakdown {
+            method,
+            count,
+            total_centavos,
+        });
+    }
+
+    let mut service_record_count: i64 = 0;
+    let mut total_gross_centavos: i64 = 0;
+    let mut total_vat_exempt_centavos: i64 = 0;
+    let mut total_discount_centavos: i64 = 0;
+    let mut total_net_billed_centavos: i64 = 0;
+    let mut discount_totals: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+
+    let mut sr_stmt = conn
+        .prepare(
+            "SELECT gross_fee_centavos, vat_exempt_centavos, discount_type,
+                    discount_amount_centavos, net_payable_centavos, recorded_at
+             FROM service_records_cache",
+        )
+        .map_err(|err| format!("Failed preparing daily closeout service records query: {err}"))?;
+
+    let sr_rows = sr_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|err| format!("Failed querying daily closeout service records: {err}"))?;
+
+    for row in sr_rows {
+        let (gross, vat_exempt, discount_type, discount_amount, net_payable, recorded_at) =
+            row.map_err(|err| format!("Failed reading closeout service record row: {err}"))?;
+        if !matches_local_date(&recorded_at, target) {
+            continue;
+        }
+        service_record_count += 1;
+        total_gross_centavos += gross;
+        total_vat_exempt_centavos += vat_exempt;
+        total_discount_centavos += discount_amount;
+        total_net_billed_centavos += net_payable;
+
+        let dtype = discount_type.trim().to_lowercase();
+        if dtype != "none" && discount_amount > 0 {
+            let entry = discount_totals.entry(dtype).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += discount_amount;
+        }
+    }
+
+    let discount_order = ["senior_citizen", "pwd", "percentage", "fixed"];
+    let mut discounts_by_type = Vec::new();
+    for key in discount_order {
+        if let Some((count, total_centavos)) = discount_totals.remove(key) {
+            discounts_by_type.push(DiscountBreakdown {
+                discount_type: key.to_string(),
+                count,
+                total_centavos,
+            });
+        }
+    }
+    for (discount_type, (count, total_centavos)) in discount_totals {
+        discounts_by_type.push(DiscountBreakdown {
+            discount_type,
+            count,
+            total_centavos,
+        });
+    }
+
+    Ok(DailyCloseoutSummary {
+        date_iso: target.to_string(),
+        currency,
+        total_collected_centavos,
+        payment_count,
+        by_method,
+        service_record_count,
+        total_gross_centavos,
+        total_vat_exempt_centavos,
+        total_discount_centavos,
+        discounts_by_type,
+        total_net_billed_centavos,
+        synced_payment_count,
+        pending_payment_count,
+        provisional_payment_count,
+    })
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Failed removing {}: {err}", path.display())),
+    }
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn validate_backup_candidate(source: &Path) -> Result<i64, String> {
+    let ro = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| format!("Selected file is not a readable SQLite database: {err}"))?;
+
+    let mut check_stmt = ro
+        .prepare("PRAGMA quick_check;")
+        .map_err(|err| format!("Selected file failed integrity check: {err}"))?;
+    let check_rows = check_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|err| format!("Selected file failed integrity check: {err}"))?;
+
+    for row in check_rows {
+        let status = row.map_err(|err| format!("Failed reading integrity check result: {err}"))?;
+        if status.trim().to_lowercase() != "ok" {
+            return Err(format!(
+                "Selected backup failed SQLite integrity check: {status}"
+            ));
+        }
+    }
+    drop(check_stmt);
+
+    let required_tables = [
+        "schema_migrations",
+        "app_meta",
+        "sync_outbox",
+        "clients_cache",
+        "service_records_cache",
+        "payments_cache",
+    ];
+    for table in required_tables {
+        let exists: bool = ro
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                params![table],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("Failed verifying backup table '{table}': {err}"))?;
+        if !exists {
+            return Err(format!(
+                "Selected file is not a valid Folix Desktop backup (missing table '{table}')."
+            ));
+        }
+    }
+
+    let schema_version: i64 = ro
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed reading backup schema version: {err}"))?;
+
+    if schema_version <= 0 {
+        return Err("Selected backup contains no valid schema migrations.".to_string());
+    }
+    if schema_version > migrations::LATEST_SCHEMA_VERSION {
+        return Err(format!(
+            "Selected backup uses newer schema v{schema_version} (this app supports up to v{}). Update Folix Desktop before restoring.",
+            migrations::LATEST_SCHEMA_VERSION
+        ));
+    }
+
+    drop(ro);
+    Ok(schema_version)
+}
+
+/// Safely restore a validated Folix Desktop `.db` snapshot while handling WAL
+/// checkpointing, sidecar cleanup, automatic pre-restore safety backup, and
+/// rollback on failure.
+pub fn restore_local_backup(
+    conn_slot: &mut Option<Connection>,
+    active_db_path: &Path,
+    source_path: &str,
+) -> Result<RestoreBackupResult, String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("Backup source path cannot be empty.".to_string());
+    }
+
+    let source = Path::new(trimmed);
+    if !source.exists() || !source.is_file() {
+        return Err("Selected backup file does not exist.".to_string());
+    }
+
+    if normalize_path_for_compare(source) == normalize_path_for_compare(active_db_path) {
+        return Err("Cannot restore directly from the active database file.".to_string());
+    }
+
+    let schema_version = validate_backup_candidate(source)?;
+
+    let backups_dir = active_db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups");
+    std::fs::create_dir_all(&backups_dir)
+        .map_err(|err| format!("Failed creating safety backups directory: {err}"))?;
+
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let mut safety_backup_path = backups_dir.join(format!("pre-restore-{stamp}.db"));
+    if safety_backup_path.exists() {
+        let short_id = Uuid::new_v4()
+            .to_string()
+            .chars()
+            .take(6)
+            .collect::<String>();
+        safety_backup_path = backups_dir.join(format!("pre-restore-{stamp}-{short_id}.db"));
+    }
+    let safety_backup_str = safety_backup_path.to_string_lossy().to_string();
+
+    {
+        let current = conn_slot
+            .as_ref()
+            .ok_or_else(|| "Active database connection is not available.".to_string())?;
+        export_local_backup(current, active_db_path, &safety_backup_str)?;
+    }
+
+    let active_conn = conn_slot
+        .take()
+        .ok_or_else(|| "Active database connection is not available.".to_string())?;
+    let _ = active_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    drop(active_conn);
+
+    let wal_path = sidecar_path(active_db_path, "-wal");
+    let shm_path = sidecar_path(active_db_path, "-shm");
+    let temp_restore_path = sidecar_path(active_db_path, ".restore.tmp");
+
+    let replace_result = (|| -> Result<Connection, String> {
+        remove_file_if_exists(&wal_path)?;
+        remove_file_if_exists(&shm_path)?;
+        remove_file_if_exists(&temp_restore_path)?;
+
+        std::fs::copy(source, &temp_restore_path)
+            .map_err(|err| format!("Failed staging backup file: {err}"))?;
+
+        remove_file_if_exists(active_db_path)?;
+        std::fs::rename(&temp_restore_path, active_db_path)
+            .map_err(|err| format!("Failed replacing active database file: {err}"))?;
+
+        open_and_initialize_db(active_db_path)
+    })();
+
+    match replace_result {
+        Ok(reopened) => {
+            *conn_slot = Some(reopened);
+            Ok(RestoreBackupResult {
+                restored_from: trimmed.to_string(),
+                safety_backup_path: safety_backup_str,
+                schema_version,
+            })
+        }
+        Err(orig_err) => {
+            let _ = remove_file_if_exists(&temp_restore_path);
+            let _ = remove_file_if_exists(&wal_path);
+            let _ = remove_file_if_exists(&shm_path);
+            let _ = std::fs::copy(&safety_backup_path, active_db_path);
+            if let Ok(recovered) = open_and_initialize_db(active_db_path) {
+                *conn_slot = Some(recovered);
+            }
+            Err(orig_err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,5 +1453,216 @@ mod tests {
         assert!(!serialized.contains("a@b.com"));
 
         clear_auth_session(&mut conn).expect("cleanup");
+    }
+
+    #[test]
+    fn daily_closeout_aggregates_methods_discounts_and_pending_counts() {
+        let conn = setup_in_memory_db();
+        conn.execute(
+            "INSERT INTO organization_cache (id, name, tax_status, default_currency, updated_at)
+             VALUES ('org-1', 'Smile Craft', 'vat_registered', 'PHP', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert org");
+
+        // Service records on 2026-12-27 (using explicit local-safe timestamps)
+        let target_date = "2026-12-27";
+        let local_ts_1 = format!("{target_date} 09:00:00");
+        let local_ts_2 = format!("{target_date} 10:30:00");
+        let local_ts_3 = format!("{target_date} 14:00:00");
+        let other_day_ts = "2026-12-26 11:00:00";
+
+        conn.execute(
+            "INSERT INTO service_records_cache (
+                id, client_id, service_name, gross_fee_centavos, vat_exempt_centavos,
+                discount_type, discount_amount_centavos, net_payable_centavos, recorded_at, sync_state, updated_at
+             ) VALUES
+             ('sr-1', 'c-1', 'Extraction', 112000, 12000, 'senior_citizen', 20000, 80000, ?1, 'synced', ?1),
+             ('sr-2', 'c-2', 'Cleaning', 100000, 0, 'pwd', 20000, 80000, ?2, 'pending', ?2),
+             ('sr-3', 'c-3', 'Whitening', 500000, 0, 'percentage', 50000, 450000, ?3, 'synced', ?3),
+             ('sr-4', 'c-4', 'Checkup', 100000, 0, 'fixed', 10000, 90000, ?3, 'synced', ?3),
+             ('sr-old', 'c-1', 'Old Visit', 200000, 0, 'none', 0, 200000, ?4, 'synced', ?4)",
+            params![local_ts_1, local_ts_2, local_ts_3, other_day_ts],
+        )
+        .expect("insert service records");
+
+        conn.execute(
+            "INSERT INTO payments_cache (
+                id, service_record_id, client_id, amount_centavos, method, status,
+                provisional_receipt_no, official_receipt_no, paid_at, sync_state, updated_at
+             ) VALUES
+             ('p-1', 'sr-1', 'c-1', 80000, 'cash', 'confirmed', 'PROV-1', 'AR-001', ?1, 'synced', ?1),
+             ('p-2', 'sr-2', 'c-2', 50000, 'gcash', 'confirmed', 'PROV-2', NULL, ?2, 'pending', ?2),
+             ('p-3', 'sr-2', 'c-2', 30000, 'cash', 'confirmed', 'PROV-3', NULL, ?3, 'pending', ?3),
+             ('p-void', 'sr-3', 'c-3', 99999, 'card', 'voided', 'PROV-4', 'AR-002', ?3, 'synced', ?3),
+             ('p-old', 'sr-old', 'c-1', 200000, 'cash', 'confirmed', 'PROV-0', 'AR-000', ?4, 'synced', ?4)",
+            params![local_ts_1, local_ts_2, local_ts_3, other_day_ts],
+        )
+        .expect("insert payments");
+
+        let summary = get_daily_closeout_summary(&conn, target_date).expect("closeout summary");
+        assert_eq!(summary.date_iso, target_date);
+        assert_eq!(summary.currency, "PHP");
+        assert_eq!(summary.payment_count, 3);
+        assert_eq!(summary.total_collected_centavos, 160000);
+        assert_eq!(summary.synced_payment_count, 1);
+        assert_eq!(summary.pending_payment_count, 2);
+        assert_eq!(summary.provisional_payment_count, 2);
+
+        assert_eq!(summary.by_method.len(), 2);
+        assert_eq!(summary.by_method[0].method, "cash");
+        assert_eq!(summary.by_method[0].count, 2);
+        assert_eq!(summary.by_method[0].total_centavos, 110000);
+        assert_eq!(summary.by_method[1].method, "gcash");
+        assert_eq!(summary.by_method[1].count, 1);
+        assert_eq!(summary.by_method[1].total_centavos, 50000);
+
+        assert_eq!(summary.service_record_count, 4);
+        assert_eq!(summary.total_gross_centavos, 812000);
+        assert_eq!(summary.total_vat_exempt_centavos, 12000);
+        assert_eq!(summary.total_discount_centavos, 100000);
+        assert_eq!(summary.total_net_billed_centavos, 700000);
+        assert_eq!(summary.discounts_by_type.len(), 4);
+        assert_eq!(summary.discounts_by_type[0].discount_type, "senior_citizen");
+        assert_eq!(summary.discounts_by_type[1].discount_type, "pwd");
+        assert_eq!(summary.discounts_by_type[2].discount_type, "percentage");
+        assert_eq!(summary.discounts_by_type[3].discount_type, "fixed");
+
+        assert!(get_daily_closeout_summary(&conn, "not-a-date").is_err());
+    }
+
+    #[test]
+    fn restore_local_backup_replaces_db_creates_safety_backup_and_rejects_invalid_files() {
+        let temp_dir = std::env::temp_dir().join(format!("folix-restore-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let active_path = temp_dir.join("folix-desktop.db");
+        let valid_backup_path = temp_dir.join("valid-backup.db");
+        let foreign_db_path = temp_dir.join("foreign.db");
+        let garbage_path = temp_dir.join("garbage.db");
+        let newer_schema_path = temp_dir.join("newer-schema.db");
+
+        // Build active DB with "LIVE CLIENT"
+        let live_conn = open_and_initialize_db(&active_path).expect("init live db");
+        live_conn
+            .execute(
+                "INSERT INTO clients_cache (id, full_name, sync_state, updated_at)
+                 VALUES ('c-live', 'LIVE CLIENT', 'synced', '2026-12-27T00:00:00Z')",
+                [],
+            )
+            .expect("insert live client");
+
+        // Build valid backup DB with "BACKUP CLIENT"
+        {
+            let b_conn = open_and_initialize_db(&valid_backup_path).expect("init backup db");
+            b_conn
+                .execute(
+                    "INSERT INTO clients_cache (id, full_name, sync_state, updated_at)
+                     VALUES ('c-bak', 'BACKUP CLIENT', 'synced', '2026-12-26T00:00:00Z')",
+                    [],
+                )
+                .expect("insert backup client");
+            let _ = b_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        // Foreign SQLite file (missing Folix tables)
+        {
+            let f_conn = Connection::open(&foreign_db_path).expect("open foreign db");
+            f_conn
+                .execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", [])
+                .expect("create foreign table");
+        }
+
+        // Garbage non-SQLite file
+        std::fs::write(&garbage_path, b"this is not a sqlite file").expect("write garbage");
+
+        // Newer incompatible schema file
+        {
+            let n_conn = open_and_initialize_db(&newer_schema_path).expect("init newer db");
+            n_conn
+                .execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at)
+                     VALUES (999, 'future_migration', '2027-01-01T00:00:00Z')",
+                    [],
+                )
+                .expect("insert future migration");
+            let _ = n_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        let mut slot = Some(live_conn);
+
+        // Reject active DB path
+        assert!(restore_local_backup(
+            &mut slot,
+            &active_path,
+            active_path.to_str().unwrap()
+        )
+        .is_err());
+
+        // Reject foreign SQLite file
+        assert!(restore_local_backup(
+            &mut slot,
+            &active_path,
+            foreign_db_path.to_str().unwrap()
+        )
+        .is_err());
+
+        // Reject non-SQLite garbage file
+        assert!(restore_local_backup(
+            &mut slot,
+            &active_path,
+            garbage_path.to_str().unwrap()
+        )
+        .is_err());
+
+        // Reject newer schema version
+        assert!(restore_local_backup(
+            &mut slot,
+            &active_path,
+            newer_schema_path.to_str().unwrap()
+        )
+        .is_err());
+
+        // Live data must still be untouched after rejected restores
+        let still_live: String = slot
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT full_name FROM clients_cache LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .expect("verify live untouched");
+        assert_eq!(still_live, "LIVE CLIENT");
+
+        // Restore valid backup
+        let res = restore_local_backup(
+            &mut slot,
+            &active_path,
+            valid_backup_path.to_str().unwrap(),
+        )
+        .expect("restore valid backup");
+        assert_eq!(res.schema_version, migrations::LATEST_SCHEMA_VERSION);
+        assert!(Path::new(&res.safety_backup_path).exists());
+
+        // Active DB now contains BACKUP CLIENT
+        let restored_name: String = slot
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT full_name FROM clients_cache LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .expect("verify restored client");
+        assert_eq!(restored_name, "BACKUP CLIENT");
+
+        // Safety backup preserves pre-restore LIVE CLIENT
+        let safety_conn = Connection::open(&res.safety_backup_path).expect("open safety backup");
+        let safety_name: String = safety_conn
+            .query_row("SELECT full_name FROM clients_cache LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .expect("verify safety client");
+        assert_eq!(safety_name, "LIVE CLIENT");
+
+        drop(safety_conn);
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

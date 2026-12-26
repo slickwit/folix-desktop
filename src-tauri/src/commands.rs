@@ -3,37 +3,53 @@ use tauri::State;
 use crate::db::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput,
     BootstrapPayload, ClientDetail, ClientRecord, CreateAppointmentInput, CreateClientInput,
-    CreatePaymentInput, CreateServiceRecordInput, EnqueueOutboxInput, OutboxItem, PaymentRow,
-    ServiceRecordRow, SupportDiagnostics, SyncOperationResult, UpdateAppointmentStatusInput,
-    UpdateClientInput, WorkspaceSnapshot,
+    CreatePaymentInput, CreateServiceRecordInput, DailyCloseoutSummary, EnqueueOutboxInput,
+    OutboxItem, PaymentRow, RestoreBackupResult, ServiceRecordRow, SupportDiagnostics,
+    SyncOperationResult, UpdateAppointmentStatusInput, UpdateClientInput, WorkspaceSnapshot,
 };
 use crate::db::{mutations, queries, reconcile, DbState};
 
-fn lock_db<'a>(
-    state: &'a State<'_, DbState>,
-) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
-    state
+fn with_db<T>(
+    state: &State<'_, DbState>,
+    op: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let guard = state
         .conn
         .lock()
-        .map_err(|_| "Failed to acquire local database lock.".to_string())
+        .map_err(|_| "Failed to acquire local database lock.".to_string())?;
+    let conn = guard
+        .as_ref()
+        .ok_or_else(|| "Local database connection is not available.".to_string())?;
+    op(conn)
+}
+
+fn with_db_mut<T>(
+    state: &State<'_, DbState>,
+    op: impl FnOnce(&mut rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = state
+        .conn
+        .lock()
+        .map_err(|_| "Failed to acquire local database lock.".to_string())?;
+    let conn = guard
+        .as_mut()
+        .ok_or_else(|| "Local database connection is not available.".to_string())?;
+    op(conn)
 }
 
 #[tauri::command]
 pub fn get_app_bootstrap_state(state: State<'_, DbState>) -> Result<AppBootstrapState, String> {
-    let conn = lock_db(&state)?;
-    queries::get_bootstrap_state(&conn)
+    with_db(&state, queries::get_bootstrap_state)
 }
 
 #[tauri::command]
 pub fn get_auth_token(state: State<'_, DbState>) -> Result<Option<String>, String> {
-    let conn = lock_db(&state)?;
-    queries::get_auth_token(&conn)
+    with_db(&state, queries::get_auth_token)
 }
 
 #[tauri::command]
 pub fn set_api_base_url(state: State<'_, DbState>, url: String) -> Result<String, String> {
-    let conn = lock_db(&state)?;
-    queries::set_api_base_url(&conn, &url)
+    with_db(&state, |conn| queries::set_api_base_url(conn, &url))
 }
 
 #[tauri::command]
@@ -41,14 +57,12 @@ pub fn save_auth_session(
     state: State<'_, DbState>,
     input: AuthSessionInput,
 ) -> Result<AppBootstrapState, String> {
-    let mut conn = lock_db(&state)?;
-    queries::save_auth_session(&mut conn, input)
+    with_db_mut(&state, |conn| queries::save_auth_session(conn, input))
 }
 
 #[tauri::command]
 pub fn clear_auth_session(state: State<'_, DbState>) -> Result<AppBootstrapState, String> {
-    let mut conn = lock_db(&state)?;
-    queries::clear_auth_session(&mut conn)
+    with_db_mut(&state, queries::clear_auth_session)
 }
 
 #[tauri::command]
@@ -56,14 +70,14 @@ pub fn list_outbox_items(
     state: State<'_, DbState>,
     status_filter: Option<String>,
 ) -> Result<Vec<OutboxItem>, String> {
-    let conn = lock_db(&state)?;
-    queries::list_outbox_items(&conn, status_filter.as_deref())
+    with_db(&state, |conn| {
+        queries::list_outbox_items(conn, status_filter.as_deref())
+    })
 }
 
 #[tauri::command]
 pub fn list_pending_outbox_items(state: State<'_, DbState>) -> Result<Vec<OutboxItem>, String> {
-    let conn = lock_db(&state)?;
-    queries::list_pending_outbox_chronological(&conn)
+    with_db(&state, queries::list_pending_outbox_chronological)
 }
 
 #[tauri::command]
@@ -71,18 +85,16 @@ pub fn enqueue_outbox_item(
     state: State<'_, DbState>,
     input: EnqueueOutboxInput,
 ) -> Result<OutboxItem, String> {
-    let mut conn = lock_db(&state)?;
-    queries::enqueue_outbox_item(&mut conn, input)
+    with_db_mut(&state, |conn| queries::enqueue_outbox_item(conn, input))
 }
 
 // ---------------------------------------------------------------------------
-// Local Device Settings, Backup & Support Diagnostics
+// Local Device Settings, Backup, Restore & Support Diagnostics
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub fn get_device_settings(state: State<'_, DbState>) -> Result<Option<String>, String> {
-    let conn = lock_db(&state)?;
-    queries::get_device_settings(&conn)
+    with_db(&state, queries::get_device_settings)
 }
 
 #[tauri::command]
@@ -90,20 +102,45 @@ pub fn save_device_settings(
     state: State<'_, DbState>,
     settings_json: String,
 ) -> Result<(), String> {
-    let conn = lock_db(&state)?;
-    queries::save_device_settings(&conn, &settings_json)
+    with_db(&state, |conn| {
+        queries::save_device_settings(conn, &settings_json)
+    })
 }
 
 #[tauri::command]
 pub fn export_local_backup(state: State<'_, DbState>, dest_path: String) -> Result<String, String> {
-    let conn = lock_db(&state)?;
-    queries::export_local_backup(&conn, &state.db_path, &dest_path)
+    with_db(&state, |conn| {
+        queries::export_local_backup(conn, &state.db_path, &dest_path)
+    })
+}
+
+#[tauri::command]
+pub fn restore_local_backup(
+    state: State<'_, DbState>,
+    source_path: String,
+) -> Result<RestoreBackupResult, String> {
+    let mut guard = state
+        .conn
+        .lock()
+        .map_err(|_| "Failed to acquire local database lock.".to_string())?;
+    queries::restore_local_backup(&mut guard, &state.db_path, &source_path)
 }
 
 #[tauri::command]
 pub fn get_support_diagnostics(state: State<'_, DbState>) -> Result<SupportDiagnostics, String> {
-    let conn = lock_db(&state)?;
-    queries::get_support_diagnostics(&conn, &state.db_path)
+    with_db(&state, |conn| {
+        queries::get_support_diagnostics(conn, &state.db_path)
+    })
+}
+
+#[tauri::command]
+pub fn get_daily_closeout_summary(
+    state: State<'_, DbState>,
+    date_iso: String,
+) -> Result<DailyCloseoutSummary, String> {
+    with_db(&state, |conn| {
+        queries::get_daily_closeout_summary(conn, &date_iso)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -112,8 +149,7 @@ pub fn get_support_diagnostics(state: State<'_, DbState>) -> Result<SupportDiagn
 
 #[tauri::command]
 pub fn get_workspace_snapshot(state: State<'_, DbState>) -> Result<WorkspaceSnapshot, String> {
-    let conn = lock_db(&state)?;
-    queries::get_workspace_snapshot(&conn)
+    with_db(&state, queries::get_workspace_snapshot)
 }
 
 #[tauri::command]
@@ -121,8 +157,7 @@ pub fn list_appointments(
     state: State<'_, DbState>,
     filter: Option<AppointmentFilterInput>,
 ) -> Result<Vec<AppointmentRecord>, String> {
-    let conn = lock_db(&state)?;
-    queries::list_appointments(&conn, filter)
+    with_db(&state, |conn| queries::list_appointments(conn, filter))
 }
 
 #[tauri::command]
@@ -130,8 +165,7 @@ pub fn list_clients(
     state: State<'_, DbState>,
     search: Option<String>,
 ) -> Result<Vec<ClientRecord>, String> {
-    let conn = lock_db(&state)?;
-    queries::list_clients(&conn, search.as_deref())
+    with_db(&state, |conn| queries::list_clients(conn, search.as_deref()))
 }
 
 #[tauri::command]
@@ -139,8 +173,7 @@ pub fn get_client_detail(
     state: State<'_, DbState>,
     client_id: String,
 ) -> Result<ClientDetail, String> {
-    let conn = lock_db(&state)?;
-    queries::get_client_detail(&conn, &client_id)
+    with_db(&state, |conn| queries::get_client_detail(conn, &client_id))
 }
 
 #[tauri::command]
@@ -149,8 +182,9 @@ pub fn list_service_records(
     search: Option<String>,
     client_id: Option<String>,
 ) -> Result<Vec<ServiceRecordRow>, String> {
-    let conn = lock_db(&state)?;
-    queries::list_service_records(&conn, search.as_deref(), client_id.as_deref())
+    with_db(&state, |conn| {
+        queries::list_service_records(conn, search.as_deref(), client_id.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -159,8 +193,9 @@ pub fn list_payments(
     search: Option<String>,
     client_id: Option<String>,
 ) -> Result<Vec<PaymentRow>, String> {
-    let conn = lock_db(&state)?;
-    queries::list_payments(&conn, search.as_deref(), client_id.as_deref())
+    with_db(&state, |conn| {
+        queries::list_payments(conn, search.as_deref(), client_id.as_deref())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -172,8 +207,7 @@ pub fn create_client_local(
     state: State<'_, DbState>,
     input: CreateClientInput,
 ) -> Result<ClientRecord, String> {
-    let mut conn = lock_db(&state)?;
-    mutations::create_client_local(&mut conn, input)
+    with_db_mut(&state, |conn| mutations::create_client_local(conn, input))
 }
 
 #[tauri::command]
@@ -181,8 +215,7 @@ pub fn update_client_local(
     state: State<'_, DbState>,
     input: UpdateClientInput,
 ) -> Result<ClientRecord, String> {
-    let mut conn = lock_db(&state)?;
-    mutations::update_client_local(&mut conn, input)
+    with_db_mut(&state, |conn| mutations::update_client_local(conn, input))
 }
 
 #[tauri::command]
@@ -190,8 +223,9 @@ pub fn create_appointment_local(
     state: State<'_, DbState>,
     input: CreateAppointmentInput,
 ) -> Result<AppointmentRecord, String> {
-    let mut conn = lock_db(&state)?;
-    mutations::create_appointment_local(&mut conn, input)
+    with_db_mut(&state, |conn| {
+        mutations::create_appointment_local(conn, input)
+    })
 }
 
 #[tauri::command]
@@ -199,8 +233,9 @@ pub fn update_appointment_status_local(
     state: State<'_, DbState>,
     input: UpdateAppointmentStatusInput,
 ) -> Result<AppointmentRecord, String> {
-    let mut conn = lock_db(&state)?;
-    mutations::update_appointment_status_local(&mut conn, input)
+    with_db_mut(&state, |conn| {
+        mutations::update_appointment_status_local(conn, input)
+    })
 }
 
 #[tauri::command]
@@ -208,8 +243,9 @@ pub fn create_service_record_local(
     state: State<'_, DbState>,
     input: CreateServiceRecordInput,
 ) -> Result<ServiceRecordRow, String> {
-    let mut conn = lock_db(&state)?;
-    mutations::create_service_record_local(&mut conn, input)
+    with_db_mut(&state, |conn| {
+        mutations::create_service_record_local(conn, input)
+    })
 }
 
 #[tauri::command]
@@ -217,8 +253,7 @@ pub fn create_payment_local(
     state: State<'_, DbState>,
     input: CreatePaymentInput,
 ) -> Result<PaymentRow, String> {
-    let mut conn = lock_db(&state)?;
-    mutations::create_payment_local(&mut conn, input)
+    with_db_mut(&state, |conn| mutations::create_payment_local(conn, input))
 }
 
 // ---------------------------------------------------------------------------
@@ -230,8 +265,9 @@ pub fn apply_bootstrap_payload(
     state: State<'_, DbState>,
     payload: BootstrapPayload,
 ) -> Result<(), String> {
-    let mut conn = lock_db(&state)?;
-    reconcile::apply_bootstrap_payload(&mut conn, payload)
+    with_db_mut(&state, |conn| {
+        reconcile::apply_bootstrap_payload(conn, payload)
+    })
 }
 
 #[tauri::command]
@@ -240,8 +276,9 @@ pub fn apply_sync_results(
     results: Vec<SyncOperationResult>,
     server_time: Option<String>,
 ) -> Result<(), String> {
-    let mut conn = lock_db(&state)?;
-    reconcile::apply_sync_results(&mut conn, results, server_time)
+    with_db_mut(&state, |conn| {
+        reconcile::apply_sync_results(conn, results, server_time)
+    })
 }
 
 #[tauri::command]
@@ -250,24 +287,26 @@ pub fn mark_outbox_items_failed(
     idempotency_keys: Vec<String>,
     error_message: String,
 ) -> Result<(), String> {
-    let mut conn = lock_db(&state)?;
-    reconcile::mark_outbox_items_failed(&mut conn, idempotency_keys, error_message)
+    with_db_mut(&state, |conn| {
+        reconcile::mark_outbox_items_failed(conn, idempotency_keys, error_message)
+    })
 }
 
 #[tauri::command]
 pub fn retry_outbox_item(state: State<'_, DbState>, outbox_id: String) -> Result<(), String> {
-    let conn = lock_db(&state)?;
-    reconcile::retry_outbox_item(&conn, &outbox_id)
+    with_db(&state, |conn| {
+        reconcile::retry_outbox_item(conn, &outbox_id)
+    })
 }
 
 #[tauri::command]
 pub fn retry_all_failed_outbox(state: State<'_, DbState>) -> Result<usize, String> {
-    let conn = lock_db(&state)?;
-    reconcile::retry_all_failed_outbox(&conn)
+    with_db(&state, reconcile::retry_all_failed_outbox)
 }
 
 #[tauri::command]
 pub fn discard_conflict_item(state: State<'_, DbState>, outbox_id: String) -> Result<(), String> {
-    let mut conn = lock_db(&state)?;
-    reconcile::discard_conflict_item(&mut conn, &outbox_id)
+    with_db_mut(&state, |conn| {
+        reconcile::discard_conflict_item(conn, &outbox_id)
+    })
 }

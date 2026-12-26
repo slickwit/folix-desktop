@@ -1,6 +1,8 @@
 use chrono::Utc;
 use rusqlite::{params, Connection};
 
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
+
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (
         1,

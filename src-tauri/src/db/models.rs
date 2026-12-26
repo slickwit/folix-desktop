@@ -68,6 +68,49 @@ pub struct SupportDiagnostics {
     pub conflict_outbox_count: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentMethodBreakdown {
+    pub method: String,
+    pub count: i64,
+    pub total_centavos: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscountBreakdown {
+    pub discount_type: String,
+    pub count: i64,
+    pub total_centavos: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyCloseoutSummary {
+    pub date_iso: String,
+    pub currency: String,
+    pub total_collected_centavos: i64,
+    pub payment_count: i64,
+    pub by_method: Vec<PaymentMethodBreakdown>,
+    pub service_record_count: i64,
+    pub total_gross_centavos: i64,
+    pub total_vat_exempt_centavos: i64,
+    pub total_discount_centavos: i64,
+    pub discounts_by_type: Vec<DiscountBreakdown>,
+    pub total_net_billed_centavos: i64,
+    pub synced_payment_count: i64,
+    pub pending_payment_count: i64,
+    pub provisional_payment_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupResult {
+    pub restored_from: String,
+    pub safety_backup_path: String,
+    pub schema_version: i64,
+}
+
 // ---------------------------------------------------------------------------
 // Local Query DTOs (camelCase for React UI)
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Loader2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 
 import { FrontDeskShell } from '@/components/layout/front-desk-shell';
@@ -18,16 +18,42 @@ import {
 import { Toaster } from '@/components/ui/toaster';
 import { runBidirectionalSync, verifySessionSilently } from '@/lib/sync-engine';
 import { isTauriRuntime } from '@/lib/tauri-db';
-import { ClientsPage } from '@/pages/clients-page';
-import { DeviceSettingsPage } from '@/pages/device-settings-page';
 import { FrontDeskPage } from '@/pages/front-desk-page';
 import { LoginPage } from '@/pages/login-page';
-import { PaymentsPage } from '@/pages/payments-page';
-import { ServiceRecordsPage } from '@/pages/service-records-page';
-import { SyncQueuePage } from '@/pages/sync-queue-page';
 import { useSyncStore } from '@/stores/sync-store';
 import { toast } from '@/stores/toast-store';
 import './App.css';
+
+const ClientsPage = lazy(() =>
+    import('@/pages/clients-page').then((m) => ({ default: m.ClientsPage })),
+);
+const ServiceRecordsPage = lazy(() =>
+    import('@/pages/service-records-page').then((m) => ({
+        default: m.ServiceRecordsPage,
+    })),
+);
+const PaymentsPage = lazy(() =>
+    import('@/pages/payments-page').then((m) => ({ default: m.PaymentsPage })),
+);
+const SyncQueuePage = lazy(() =>
+    import('@/pages/sync-queue-page').then((m) => ({
+        default: m.SyncQueuePage,
+    })),
+);
+const DeviceSettingsPage = lazy(() =>
+    import('@/pages/device-settings-page').then((m) => ({
+        default: m.DeviceSettingsPage,
+    })),
+);
+
+function RouteLoadingFallback() {
+    return (
+        <div className="flex min-h-[240px] items-center justify-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin text-primary" />
+            <span>Loading view...</span>
+        </div>
+    );
+}
 
 const queryClient = new QueryClient({
     defaultOptions: {
@@ -204,11 +230,46 @@ function AppRoutes() {
                     }
                 >
                     <Route index element={<FrontDeskPage />} />
-                    <Route path="clients" element={<ClientsPage />} />
-                    <Route path="records" element={<ServiceRecordsPage />} />
-                    <Route path="payments" element={<PaymentsPage />} />
-                    <Route path="sync" element={<SyncQueuePage />} />
-                    <Route path="device" element={<DeviceSettingsPage />} />
+                    <Route
+                        path="clients"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <ClientsPage />
+                            </Suspense>
+                        }
+                    />
+                    <Route
+                        path="records"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <ServiceRecordsPage />
+                            </Suspense>
+                        }
+                    />
+                    <Route
+                        path="payments"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <PaymentsPage />
+                            </Suspense>
+                        }
+                    />
+                    <Route
+                        path="sync"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <SyncQueuePage />
+                            </Suspense>
+                        }
+                    />
+                    <Route
+                        path="device"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <DeviceSettingsPage />
+                            </Suspense>
+                        }
+                    />
                 </Route>
                 <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
