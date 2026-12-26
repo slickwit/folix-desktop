@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import {
+    Calculator,
     CalendarClock,
     ClipboardList,
     CreditCard,
@@ -138,6 +139,13 @@ export function CommandPalette({
                 badge: 'Ctrl+Shift+P',
                 icon: CreditCard,
                 action: () => navigate('/payments?newPayment=1'),
+            },
+            {
+                id: 'act-closeout',
+                group: 'Quick Actions',
+                label: 'Daily Counter Closeout (X-Read)',
+                icon: Calculator,
+                action: () => navigate('/payments?closeout=1'),
             },
             {
                 id: 'act-sync',

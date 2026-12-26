@@ -14,10 +14,12 @@ import type {
     CreateClientInput,
     CreatePaymentInput,
     CreateServiceRecordInput,
+    DailyCloseoutSummary,
     DeviceSettings,
     EnqueueOutboxInput,
     OutboxItem,
     PaymentRow,
+    RestoreBackupResult,
     ServiceRecordRow,
     SupportDiagnostics,
     SyncOperationResult,
@@ -514,6 +516,43 @@ export async function exportLocalBackup(destPath: string): Promise<string> {
     throw new Error('Local database backup requires the desktop app.');
 }
 
+export async function restoreLocalBackup(
+    sourcePath: string,
+): Promise<RestoreBackupResult> {
+    if (isTauriRuntime()) {
+        return invoke<RestoreBackupResult>('restore_local_backup', {
+            sourcePath,
+        });
+    }
+    throw new Error('Local database restore requires the desktop app.');
+}
+
+export async function getDailyCloseoutSummary(
+    dateIso: string,
+): Promise<DailyCloseoutSummary> {
+    if (isTauriRuntime()) {
+        return invoke<DailyCloseoutSummary>('get_daily_closeout_summary', {
+            dateIso,
+        });
+    }
+    return {
+        dateIso,
+        currency: 'PHP',
+        totalCollectedCentavos: 0,
+        paymentCount: 0,
+        byMethod: [],
+        serviceRecordCount: 0,
+        totalGrossCentavos: 0,
+        totalVatExemptCentavos: 0,
+        totalDiscountCentavos: 0,
+        discountsByType: [],
+        totalNetBilledCentavos: 0,
+        syncedPaymentCount: 0,
+        pendingPaymentCount: 0,
+        provisionalPaymentCount: 0,
+    };
+}
+
 export async function getSupportDiagnostics(): Promise<SupportDiagnostics> {
     if (isTauriRuntime()) {
         return invoke<SupportDiagnostics>('get_support_diagnostics');
@@ -522,7 +561,7 @@ export async function getSupportDiagnostics(): Promise<SupportDiagnostics> {
     const meta = readBrowserMeta();
     const outbox = readBrowserOutbox();
     return {
-        appVersion: '0.3.0',
+        appVersion: '0.4.0',
         os: 'browser',
         arch: 'preview',
         deviceId: meta.deviceId,

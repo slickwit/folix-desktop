@@ -4,8 +4,11 @@ import {
 } from 'tauri-plugin-thermal-printer';
 
 import {
+    buildDailyCloseoutReceipt,
+    buildRawTapeThermalPrintJob,
     buildReceiptFromPayment,
     buildThermalPrintJob,
+    type DailyCloseoutReceiptInput,
     type ReceiptDocument,
 } from '@/lib/receipt-builder';
 import { isTauriRuntime } from '@/lib/tauri-db';
@@ -91,5 +94,47 @@ export async function printReceiptWithFallback({
             err instanceof Error ? err.message : String(err ?? 'Unknown error');
         toast.warning('Thermal print failed — opened print preview', reason);
         onFallbackOpen(payment);
+    }
+}
+
+/**
+ * Prints an end-of-day Daily Counter Closeout (X-Read) slip via ESC/POS when
+ * silent thermal mode is enabled, falling back cleanly to the A5 print dialog
+ * on failure so closeout never stalls.
+ */
+export async function printDailyCloseoutWithFallback({
+    input,
+    settings,
+    onFallbackPrint,
+}: {
+    input: DailyCloseoutReceiptInput;
+    settings: DeviceSettings;
+    onFallbackPrint: () => void;
+}): Promise<void> {
+    if (settings.printMode !== 'thermal') {
+        onFallbackPrint();
+        return;
+    }
+
+    const target = resolvePrinterTarget(settings);
+    if (!target || !isTauriRuntime()) {
+        toast.warning(
+            'Thermal printer unavailable — opened print dialog',
+            'Select a printer in Device & Hardware to enable silent printing.',
+        );
+        onFallbackPrint();
+        return;
+    }
+
+    try {
+        const tape = buildDailyCloseoutReceipt(input, settings.paperWidth);
+        const job = buildRawTapeThermalPrintJob(tape, target, settings, false);
+        await print_thermal_printer(job);
+        toast.success('Daily closeout printed', `Sent to ${target}.`);
+    } catch (err) {
+        const reason =
+            err instanceof Error ? err.message : String(err ?? 'Unknown error');
+        toast.warning('Thermal print failed — opened print dialog', reason);
+        onFallbackPrint();
     }
 }

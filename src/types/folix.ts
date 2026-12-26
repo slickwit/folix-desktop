@@ -422,3 +422,38 @@ export type SupportDiagnostics = {
     failedOutboxCount: number;
     conflictOutboxCount: number;
 };
+
+export type PaymentMethodBreakdown = {
+    method: string;
+    count: number;
+    totalCentavos: number;
+};
+
+export type DiscountBreakdown = {
+    discountType: string;
+    count: number;
+    totalCentavos: number;
+};
+
+export type DailyCloseoutSummary = {
+    dateIso: string;
+    currency: string;
+    totalCollectedCentavos: number;
+    paymentCount: number;
+    byMethod: PaymentMethodBreakdown[];
+    serviceRecordCount: number;
+    totalGrossCentavos: number;
+    totalVatExemptCentavos: number;
+    totalDiscountCentavos: number;
+    discountsByType: DiscountBreakdown[];
+    totalNetBilledCentavos: number;
+    syncedPaymentCount: number;
+    pendingPaymentCount: number;
+    provisionalPaymentCount: number;
+};
+
+export type RestoreBackupResult = {
+    restoredFrom: string;
+    safetyBackupPath: string;
+    schemaVersion: number;
+};

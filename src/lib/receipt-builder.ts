@@ -7,6 +7,7 @@ import {
 
 import { formatDiscountBadgeLabel } from '@/lib/billing-math';
 import type {
+    DailyCloseoutSummary,
     DeviceSettings,
     OrganizationRecord,
     PaymentRow,
@@ -419,15 +420,14 @@ export function formatReceiptPaperTape(
     return lines.join('\n');
 }
 
-export function buildThermalPrintJob(
-    doc: ReceiptDocument,
+export function buildRawTapeThermalPrintJob(
+    tape: string,
     target: string,
     settings: DeviceSettings,
-    isCashPayment: boolean,
+    openCashDrawer: boolean,
 ): PrintJobRequest {
     const paperSize: PaperSize =
         settings.paperWidth === '58mm' ? 'Mm58' : 'Mm80';
-    const tape = formatReceiptPaperTape(doc, settings.paperWidth);
 
     const sections: PrintSections[] = [
         {
@@ -443,7 +443,7 @@ export function buildThermalPrintJob(
         sections.push({ Beep: { times: 1, duration: 50 } });
     }
 
-    if (isCashPayment && settings.openCashDrawerOnCash) {
+    if (openCashDrawer && settings.openCashDrawerOnCash) {
         sections.push({ Drawer: { pin: 2, pulse_time: 100 } });
     }
 
@@ -460,4 +460,182 @@ export function buildThermalPrintJob(
         },
         sections,
     };
+}
+
+export function buildThermalPrintJob(
+    doc: ReceiptDocument,
+    target: string,
+    settings: DeviceSettings,
+    isCashPayment: boolean,
+): PrintJobRequest {
+    const tape = formatReceiptPaperTape(doc, settings.paperWidth);
+    return buildRawTapeThermalPrintJob(tape, target, settings, isCashPayment);
+}
+
+export type DailyCloseoutReceiptInput = {
+    summary: DailyCloseoutSummary;
+    organization: OrganizationRecord | null;
+    staffName: string;
+    paymentMethods: Record<string, string>;
+    generatedAt?: Date;
+};
+
+const DISCOUNT_TYPE_LABELS: Record<string, string> = {
+    senior_citizen: 'Senior Citizen (20%)',
+    pwd: 'PWD (20%)',
+    percentage: 'Percentage',
+    fixed: 'Fixed',
+};
+
+export function formatCloseoutDiscountLabel(discountType: string): string {
+    return (
+        DISCOUNT_TYPE_LABELS[discountType] ??
+        discountType.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+    );
+}
+
+/**
+ * Formats an end-of-day counter closeout X-Read slip in pure ASCII constrained
+ * to 58mm (32 cols) or 80mm (48 cols) thermal paper width.
+ */
+export function buildDailyCloseoutReceipt(
+    input: DailyCloseoutReceiptInput,
+    width: ThermalPaperWidth,
+): string {
+    const cols = paperColumns(width);
+    const divider = '-'.repeat(cols);
+    const { summary, organization, staffName, paymentMethods } = input;
+    const generatedAt = input.generatedAt ?? new Date();
+    const currency = summary.currency || organization?.defaultCurrency || 'PHP';
+    const lines: string[] = [];
+
+    for (const line of wrapReceiptText(organization?.name ?? 'Folix', cols)) {
+        lines.push(centerLine(line, cols));
+    }
+    if (organization?.address) {
+        for (const line of wrapReceiptText(organization.address, cols)) {
+            lines.push(centerLine(line, cols));
+        }
+    }
+    lines.push(divider);
+    lines.push(centerLine('DAILY COUNTER CLOSEOUT', cols));
+    lines.push(centerLine('(X-READ SUMMARY)', cols));
+    lines.push(divider);
+
+    lines.push(twoColLine('Date', summary.dateIso, cols));
+    lines.push(twoColLine('Staff', staffName || 'Front Desk', cols));
+    lines.push(
+        twoColLine(
+            'Generated',
+            generatedAt.toLocaleTimeString('en-PH', {
+                hour: '2-digit',
+                minute: '2-digit',
+            }),
+            cols,
+        ),
+    );
+    lines.push(divider);
+
+    lines.push(
+        twoColLine(
+            'TOTAL COLLECTED',
+            formatAsciiCurrency(summary.totalCollectedCentavos, currency),
+            cols,
+        ),
+    );
+    lines.push(twoColLine('Payments', String(summary.paymentCount), cols));
+    lines.push(divider);
+
+    if (summary.byMethod.length === 0) {
+        lines.push(centerLine('No payments collected', cols));
+    } else {
+        for (const entry of summary.byMethod) {
+            const label =
+                paymentMethods[entry.method] ??
+                entry.method
+                    .replace(/_/g, ' ')
+                    .replace(/\b\w/g, (c) => c.toUpperCase());
+            lines.push(
+                twoColLine(
+                    `${label} (${entry.count})`,
+                    formatAsciiCurrency(entry.totalCentavos, currency),
+                    cols,
+                ),
+            );
+        }
+    }
+
+    lines.push(divider);
+    lines.push(
+        twoColLine('Visits Billed', String(summary.serviceRecordCount), cols),
+    );
+    lines.push(
+        twoColLine(
+            'Gross Billed',
+            formatAsciiCurrency(summary.totalGrossCentavos, currency),
+            cols,
+        ),
+    );
+    if (summary.totalVatExemptCentavos > 0) {
+        lines.push(
+            twoColLine(
+                'Less VAT Exempt',
+                `-${formatAsciiCurrency(summary.totalVatExemptCentavos, currency)}`,
+                cols,
+            ),
+        );
+    }
+    if (summary.discountsByType.length > 0) {
+        for (const d of summary.discountsByType) {
+            const dLabel =
+                d.discountType === 'senior_citizen'
+                    ? `SC 20% (${d.count})`
+                    : d.discountType === 'pwd'
+                      ? `PWD 20% (${d.count})`
+                      : `${formatCloseoutDiscountLabel(d.discountType)} (${d.count})`;
+            lines.push(
+                twoColLine(
+                    dLabel,
+                    `-${formatAsciiCurrency(d.totalCentavos, currency)}`,
+                    cols,
+                ),
+            );
+        }
+    }
+    lines.push(
+        twoColLine(
+            'Net Billed',
+            formatAsciiCurrency(summary.totalNetBilledCentavos, currency),
+            cols,
+        ),
+    );
+    lines.push(divider);
+    lines.push(
+        twoColLine('Synced Payments', String(summary.syncedPaymentCount), cols),
+    );
+    lines.push(
+        twoColLine(
+            'Unsynced Payments',
+            String(summary.pendingPaymentCount),
+            cols,
+        ),
+    );
+
+    if (
+        summary.pendingPaymentCount > 0 ||
+        summary.provisionalPaymentCount > 0
+    ) {
+        lines.push(divider);
+        for (const line of wrapReceiptText(
+            `WARNING: Includes ${summary.pendingPaymentCount} unsynced / ${summary.provisionalPaymentCount} provisional payment(s). Sync to finalize official AR numbers.`,
+            cols,
+        )) {
+            lines.push(centerLine(line, cols));
+        }
+    }
+
+    lines.push(divider);
+    lines.push(centerLine('END OF X-READ SUMMARY', cols));
+
+    return lines.join('\n');
 }

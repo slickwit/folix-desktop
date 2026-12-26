@@ -1,8 +1,16 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, CreditCard, Plus, Receipt, Search } from 'lucide-react';
+import {
+    Calculator,
+    Clock,
+    CreditCard,
+    Plus,
+    Receipt,
+    Search,
+} from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
+import { DailyCloseoutDialog } from '@/components/billing/daily-closeout-dialog';
 import { PaymentReceiptDialog } from '@/components/billing/payment-receipt-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -57,6 +65,7 @@ export function PaymentsPage() {
 
     const [search, setSearch] = useState('');
     const [dialogOpen, setDialogOpen] = useState(false);
+    const [closeoutOpen, setCloseoutOpen] = useState(false);
     const [receiptPayment, setReceiptPayment] = useState<PaymentRow | null>(
         null,
     );
@@ -107,6 +116,12 @@ export function PaymentsPage() {
         const paramRecordId = searchParams.get('serviceRecordId');
         const paramClientId = searchParams.get('clientId');
         const paramNewPayment = searchParams.get('newPayment');
+        const paramCloseout = searchParams.get('closeout');
+        if (paramCloseout === '1') {
+            setCloseoutOpen(true);
+            setSearchParams({}, { replace: true });
+            return;
+        }
         if (!paramRecordId && !paramClientId && paramNewPayment !== '1') {
             return;
         }
@@ -243,10 +258,20 @@ export function PaymentsPage() {
                     </p>
                 </div>
 
-                <Button type="button" onClick={openCollectDialog}>
-                    <Plus className="size-4" />
-                    Collect Payment
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setCloseoutOpen(true)}
+                    >
+                        <Calculator className="size-4" />
+                        Daily Closeout
+                    </Button>
+                    <Button type="button" onClick={openCollectDialog}>
+                        <Plus className="size-4" />
+                        Collect Payment
+                    </Button>
+                </div>
             </div>
 
             <Card>
@@ -588,6 +613,11 @@ export function PaymentsPage() {
                         setReceiptPayment(null);
                     }
                 }}
+            />
+
+            <DailyCloseoutDialog
+                open={closeoutOpen}
+                onOpenChange={setCloseoutOpen}
             />
         </div>
     );

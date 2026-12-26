@@ -1,3 +1,5 @@
+use crate::db::models::DailyCloseoutSummary;
+
 /// Pure-ASCII currency formatting for ESC/POS thermal printers so budget
 /// units never emit garbled glyphs for `₱`.
 #[allow(dead_code)]
@@ -96,9 +98,91 @@ pub fn format_two_col(left: &str, right: &str, width: usize) -> String {
     format!("{left_trimmed}{}{right}", " ".repeat(padding))
 }
 
+/// Formats an end-of-day counter closeout X-Read slip in pure ASCII constrained
+/// to `width` columns (`32` for 58mm, `48` for 80mm).
+#[allow(dead_code)]
+pub fn format_daily_closeout_tape(
+    business_name: &str,
+    summary: &DailyCloseoutSummary,
+    width: usize,
+) -> String {
+    let divider = "-".repeat(width);
+    let mut lines: Vec<String> = Vec::new();
+
+    for line in wrap_line(business_name, width) {
+        lines.push(line);
+    }
+    for line in wrap_line("DAILY COUNTER CLOSEOUT (X-READ)", width) {
+        lines.push(line);
+    }
+    lines.push(format_two_col("Date", &summary.date_iso, width));
+    lines.push(divider.clone());
+
+    lines.push(format_two_col(
+        "TOTAL COLLECTED",
+        &format_php_ascii(summary.total_collected_centavos),
+        width,
+    ));
+    lines.push(format_two_col(
+        "Payments",
+        &summary.payment_count.to_string(),
+        width,
+    ));
+    lines.push(divider.clone());
+
+    for entry in &summary.by_method {
+        let label = format!("{} ({})", entry.method.to_uppercase(), entry.count);
+        lines.push(format_two_col(
+            &label,
+            &format_php_ascii(entry.total_centavos),
+            width,
+        ));
+    }
+
+    lines.push(divider.clone());
+    lines.push(format_two_col(
+        "Gross Billed",
+        &format_php_ascii(summary.total_gross_centavos),
+        width,
+    ));
+    if summary.total_vat_exempt_centavos > 0 {
+        lines.push(format_two_col(
+            "VAT Exempt",
+            &format!("-{}", format_php_ascii(summary.total_vat_exempt_centavos)),
+            width,
+        ));
+    }
+    if summary.total_discount_centavos > 0 {
+        lines.push(format_two_col(
+            "Discounts",
+            &format!("-{}", format_php_ascii(summary.total_discount_centavos)),
+            width,
+        ));
+    }
+    lines.push(format_two_col(
+        "Net Billed",
+        &format_php_ascii(summary.total_net_billed_centavos),
+        width,
+    ));
+
+    if summary.pending_payment_count > 0 || summary.provisional_payment_count > 0 {
+        lines.push(divider);
+        let note = format!(
+            "Includes {} unsynced / {} provisional payment(s).",
+            summary.pending_payment_count, summary.provisional_payment_count
+        );
+        for line in wrap_line(&note, width) {
+            lines.push(line);
+        }
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::models::{DiscountBreakdown, PaymentMethodBreakdown};
 
     #[test]
     fn format_php_ascii_uses_ascii_php_prefix_without_peso_glyph() {
@@ -138,5 +222,54 @@ mod tests {
         let line_48 = format_two_col("Net Payable", "PHP 800.00", 48);
         assert_eq!(line_48.chars().count(), 48);
         assert!(line_48.ends_with("PHP 800.00"));
+    }
+
+    #[test]
+    fn daily_closeout_tape_respects_32_and_48_columns_and_ascii_php() {
+        let summary = DailyCloseoutSummary {
+            date_iso: "2026-12-27".to_string(),
+            currency: "PHP".to_string(),
+            total_collected_centavos: 160000,
+            payment_count: 3,
+            by_method: vec![
+                PaymentMethodBreakdown {
+                    method: "cash".to_string(),
+                    count: 2,
+                    total_centavos: 110000,
+                },
+                PaymentMethodBreakdown {
+                    method: "gcash".to_string(),
+                    count: 1,
+                    total_centavos: 50000,
+                },
+            ],
+            service_record_count: 2,
+            total_gross_centavos: 212000,
+            total_vat_exempt_centavos: 12000,
+            total_discount_centavos: 40000,
+            discounts_by_type: vec![DiscountBreakdown {
+                discount_type: "senior_citizen".to_string(),
+                count: 1,
+                total_centavos: 20000,
+            }],
+            total_net_billed_centavos: 160000,
+            synced_payment_count: 1,
+            pending_payment_count: 2,
+            provisional_payment_count: 2,
+        };
+
+        for width in [32usize, 48usize] {
+            let tape = format_daily_closeout_tape("Smile Craft Clinic", &summary, width);
+            assert!(tape.is_ascii());
+            assert!(!tape.contains('₱'));
+            assert!(tape.contains("PHP 1,600.00"));
+            assert!(tape.contains("unsynced"));
+            for line in tape.lines() {
+                assert!(
+                    line.chars().count() <= width,
+                    "closeout line exceeded {width} chars: {line:?}"
+                );
+            }
+        }
     }
 }
