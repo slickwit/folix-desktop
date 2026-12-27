@@ -288,6 +288,7 @@ export function FrontDeskShell() {
     async function performSignOut() {
         setSignOutConfirmOpen(false);
         await signOut();
+        queryClient.clear();
         navigate('/login', { replace: true });
     }
 

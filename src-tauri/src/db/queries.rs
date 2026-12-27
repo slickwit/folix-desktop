@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local, NaiveDate, Utc};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -18,6 +18,7 @@ pub const META_DEVICE_ID: &str = "device_id";
 pub const META_API_BASE_URL: &str = "api_base_url";
 pub const META_LAST_SYNCED_AT: &str = "last_synced_at";
 pub const META_ACTIVE_ORG_ID: &str = "active_org_id";
+pub const META_CACHED_ORG_ID: &str = "cached_org_id";
 pub const META_USER_PROFILE_JSON: &str = "user_profile_json";
 pub const META_DEVICE_SETTINGS_JSON: &str = "device_settings_json";
 
@@ -261,6 +262,39 @@ pub fn set_api_base_url(conn: &Connection, url: &str) -> Result<String, String> 
     Ok(normalized)
 }
 
+fn clear_workspace_cache_tx(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "DELETE FROM payments_cache;
+         DELETE FROM service_records_cache;
+         DELETE FROM appointments_cache;
+         DELETE FROM clients_cache;
+         DELETE FROM services_cache;
+         DELETE FROM providers_cache;
+         DELETE FROM organization_cache;
+         DELETE FROM sync_outbox;",
+    )
+    .map_err(|err| format!("Failed clearing cached workspace tables: {err}"))?;
+
+    delete_meta(tx, META_LAST_SYNCED_AT)?;
+    delete_meta(tx, META_CACHED_ORG_ID)?;
+    Ok(())
+}
+
+fn resolve_cached_org_id(conn: &Connection) -> Result<Option<String>, String> {
+    if let Some(org_id) = get_meta(conn, META_CACHED_ORG_ID)? {
+        let trimmed = org_id.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+
+    conn.query_row("SELECT id FROM organization_cache LIMIT 1", [], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(|err| format!("Failed reading cached organization id: {err}"))
+}
+
 pub fn save_auth_session(
     conn: &mut Connection,
     input: AuthSessionInput,
@@ -274,6 +308,20 @@ pub fn save_auth_session(
         .transaction()
         .map_err(|err| format!("Failed starting auth session transaction: {err}"))?;
 
+    let next_org_id = input
+        .active_org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let previous_org_id = resolve_cached_org_id(&tx)?;
+
+    if previous_org_id.as_deref() != next_org_id {
+        let has_stale_rows = previous_org_id.is_some();
+        if has_stale_rows {
+            clear_workspace_cache_tx(&tx)?;
+        }
+    }
+
     save_auth_token(&tx, token)?;
 
     if let Some(url) = input.api_base_url {
@@ -281,11 +329,12 @@ pub fn save_auth_session(
         set_meta(&tx, META_API_BASE_URL, &normalized)?;
     }
 
-    match input.active_org_id {
-        Some(org_id) if !org_id.trim().is_empty() => {
-            set_meta(&tx, META_ACTIVE_ORG_ID, org_id.trim())?;
+    match next_org_id {
+        Some(org_id) => {
+            set_meta(&tx, META_ACTIVE_ORG_ID, org_id)?;
+            set_meta(&tx, META_CACHED_ORG_ID, org_id)?;
         }
-        _ => {
+        None => {
             delete_meta(&tx, META_ACTIVE_ORG_ID)?;
         }
     }
@@ -313,6 +362,20 @@ pub fn clear_auth_session(conn: &mut Connection) -> Result<AppBootstrapState, St
     clear_auth_token(&tx)?;
     delete_meta(&tx, META_ACTIVE_ORG_ID)?;
     delete_meta(&tx, META_USER_PROFILE_JSON)?;
+
+    let unsynced_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sync_outbox WHERE status IN ('pending', 'failed', 'conflict')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed counting unsynced outbox rows on sign-out: {err}"))?;
+
+    if unsynced_count == 0 {
+        clear_workspace_cache_tx(&tx)?;
+    } else if let Some(cached_org_id) = resolve_cached_org_id(&tx)? {
+        set_meta(&tx, META_CACHED_ORG_ID, &cached_org_id)?;
+    }
 
     tx.commit()
         .map_err(|err| format!("Failed committing sign-out transaction: {err}"))?;
@@ -1664,5 +1727,140 @@ mod tests {
         drop(safety_conn);
         drop(slot);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn clear_auth_session_wipes_tenant_cache_when_no_unsynced_items_exist() {
+        let mut conn = setup_in_memory_db();
+        let initial = get_bootstrap_state(&conn).expect("initial state");
+        save_device_settings(&conn, r#"{"printMode":"thermal"}"#).expect("save device settings");
+        set_meta(&conn, META_LAST_SYNCED_AT, "2026-12-27T00:00:00Z").expect("set last synced");
+
+        save_auth_session(
+            &mut conn,
+            AuthSessionInput {
+                token: "tok-org-a".to_string(),
+                api_base_url: Some("https://a.folix.ph".to_string()),
+                active_org_id: Some("org-a".to_string()),
+                user_profile_json: Some(r#"{"name":"Test User","email":"test@example.com"}"#.to_string()),
+            },
+        )
+        .expect("save org a session");
+
+        conn.execute(
+            "INSERT INTO organization_cache (id, name, tax_status, updated_at)
+             VALUES ('org-a', 'Org A Clinic', 'non_vat', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert org a");
+        conn.execute(
+            "INSERT INTO clients_cache (id, full_name, sync_state, updated_at)
+             VALUES ('c-a', 'Alice Org A', 'synced', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert client a");
+
+        let cleared = clear_auth_session(&mut conn).expect("clear session");
+        assert!(!cleared.has_session);
+        assert!(cleared.last_synced_at.is_none());
+        assert_eq!(cleared.device_id, initial.device_id);
+        assert_eq!(cleared.api_base_url, "https://a.folix.ph");
+        assert!(get_device_settings(&conn).expect("device settings").is_some());
+
+        let org_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM organization_cache", [], |r| r.get(0))
+            .expect("count orgs");
+        let client_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clients_cache", [], |r| r.get(0))
+            .expect("count clients");
+        assert_eq!(org_count, 0);
+        assert_eq!(client_count, 0);
+        assert_eq!(get_meta(&conn, META_CACHED_ORG_ID).expect("cached org"), None);
+    }
+
+    #[test]
+    fn save_auth_session_switches_org_and_wipes_previous_org_cache_and_outbox() {
+        let mut conn = setup_in_memory_db();
+        save_auth_session(
+            &mut conn,
+            AuthSessionInput {
+                token: "tok-org-a".to_string(),
+                api_base_url: Some("http://localhost:8000".to_string()),
+                active_org_id: Some("org-a".to_string()),
+                user_profile_json: Some(r#"{"name":"Test","email":"test@example.com"}"#.to_string()),
+            },
+        )
+        .expect("login org a");
+
+        conn.execute(
+            "INSERT INTO organization_cache (id, name, tax_status, updated_at)
+             VALUES ('org-a', 'Org A Clinic', 'non_vat', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert org a");
+        conn.execute(
+            "INSERT INTO clients_cache (id, full_name, sync_state, updated_at)
+             VALUES ('c-a', 'Alice Org A', 'pending', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert pending client a");
+        set_meta(&conn, META_LAST_SYNCED_AT, "2026-12-27T00:00:00Z").expect("set last synced");
+        enqueue_outbox_item(
+            &mut conn,
+            EnqueueOutboxInput {
+                idempotency_key: None,
+                entity_type: "client".to_string(),
+                entity_id: "c-a".to_string(),
+                action: "create".to_string(),
+                payload_json: "{}".to_string(),
+            },
+        )
+        .expect("enqueue pending outbox item");
+
+        // Signing out while pending outbox exists preserves org-a cache for same-org re-login
+        let after_logout = clear_auth_session(&mut conn).expect("logout with pending");
+        assert_eq!(after_logout.pending_outbox_count, 1);
+        assert_eq!(
+            get_meta(&conn, META_CACHED_ORG_ID).expect("cached org preserved").as_deref(),
+            Some("org-a")
+        );
+
+        // Re-logging in as the same org preserves pending data
+        let same_org = save_auth_session(
+            &mut conn,
+            AuthSessionInput {
+                token: "tok-org-a-2".to_string(),
+                api_base_url: None,
+                active_org_id: Some("org-a".to_string()),
+                user_profile_json: None,
+            },
+        )
+        .expect("re-login org a");
+        assert_eq!(same_org.pending_outbox_count, 1);
+
+        // Switching into dev-org (or a different org) wipes org-a cache, outbox & last_synced_at
+        let dev_session = save_auth_session(
+            &mut conn,
+            AuthSessionInput {
+                token: "dev-local-token".to_string(),
+                api_base_url: None,
+                active_org_id: Some("dev-org".to_string()),
+                user_profile_json: Some(r#"{"name":"Front Desk (Dev)","email":"frontdesk@folix.local"}"#.to_string()),
+            },
+        )
+        .expect("switch to dev-org");
+        assert_eq!(dev_session.pending_outbox_count, 0);
+        assert!(dev_session.last_synced_at.is_none());
+
+        let org_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM organization_cache", [], |r| r.get(0))
+            .expect("count orgs");
+        let client_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clients_cache", [], |r| r.get(0))
+            .expect("count clients");
+        assert_eq!(org_count, 0);
+        assert_eq!(client_count, 0);
+
+        clear_auth_session(&mut conn).expect("cleanup");
     }
 }

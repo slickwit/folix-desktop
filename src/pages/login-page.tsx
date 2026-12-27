@@ -75,6 +75,8 @@ export function LoginPage() {
                 }),
             });
 
+            queryClient.clear();
+
             // Kick off immediate bidirectional sync (push pending first, then pull bootstrap).
             void runBidirectionalSync(queryClient);
 
@@ -104,11 +106,12 @@ export function LoginPage() {
                 userProfileJson: JSON.stringify({
                     id: 'dev-user',
                     name: 'Front Desk (Dev)',
-                    email: email.trim() || 'frontdesk@folix.local',
+                    email: 'frontdesk@folix.local',
                     role: 'staff',
                     organizationName: 'Folix Local Dev',
                 }),
             });
+            queryClient.clear();
             navigate('/', { replace: true });
         } catch (err) {
             setError(
