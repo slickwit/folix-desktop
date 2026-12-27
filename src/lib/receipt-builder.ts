@@ -7,6 +7,7 @@ import {
 
 import { formatDiscountBadgeLabel } from '@/lib/billing-math';
 import type {
+    CounterSaleRecord,
     DailyCloseoutSummary,
     DeviceSettings,
     OrganizationRecord,
@@ -16,6 +17,12 @@ import type {
 
 export const BIR_EOPT_NOTICE_ASCII =
     'Acknowledgment Receipt - Supplementary proof of payment only. Not an Official BIR Sales/Service Invoice and not valid for claiming input tax.';
+
+export const ORDER_SLIP_TITLE = 'ORDER / ACKNOWLEDGMENT SLIP';
+export const ORDER_SLIP_EOPT_NOTICE =
+    'THIS DOCUMENT IS NOT VALID FOR CLAIM OF INPUT TAX.';
+export const ORDER_SLIP_EOPT_SUB_NOTICE =
+    'Supplementary order / acknowledgment slip only. Not an official BIR Sales or Service Invoice.';
 
 export type ReceiptLineItem = {
     label: string;
@@ -477,6 +484,7 @@ export type DailyCloseoutReceiptInput = {
     organization: OrganizationRecord | null;
     staffName: string;
     paymentMethods: Record<string, string>;
+    showRetailBreakdown?: boolean;
     generatedAt?: Date;
 };
 
@@ -544,6 +552,33 @@ export function buildDailyCloseoutReceipt(
         ),
     );
     lines.push(twoColLine('Payments', String(summary.paymentCount), cols));
+    if (
+        input.showRetailBreakdown ||
+        summary.completedSlipsCount > 0 ||
+        summary.voidedSlipsCount > 0
+    ) {
+        lines.push(
+            twoColLine(
+                'Service Revenue',
+                formatAsciiCurrency(summary.serviceRevenueCentavos, currency),
+                cols,
+            ),
+        );
+        lines.push(
+            twoColLine(
+                'Retail Revenue',
+                formatAsciiCurrency(summary.retailRevenueCentavos, currency),
+                cols,
+            ),
+        );
+        lines.push(
+            twoColLine(
+                'Counter Slips',
+                `${summary.completedSlipsCount} ok / ${summary.voidedSlipsCount} void`,
+                cols,
+            ),
+        );
+    }
     lines.push(divider);
 
     if (summary.byMethod.length === 0) {
@@ -623,11 +658,12 @@ export function buildDailyCloseoutReceipt(
 
     if (
         summary.pendingPaymentCount > 0 ||
-        summary.provisionalPaymentCount > 0
+        summary.provisionalPaymentCount > 0 ||
+        summary.pendingCounterSalesCount > 0
     ) {
         lines.push(divider);
         for (const line of wrapReceiptText(
-            `WARNING: Includes ${summary.pendingPaymentCount} unsynced / ${summary.provisionalPaymentCount} provisional payment(s). Sync to finalize official AR numbers.`,
+            `WARNING: Includes ${summary.pendingPaymentCount} unsynced / ${summary.provisionalPaymentCount} provisional payment(s) and ${summary.pendingCounterSalesCount} pending slip(s). Sync to finalize official numbers.`,
             cols,
         )) {
             lines.push(centerLine(line, cols));
@@ -636,6 +672,223 @@ export function buildDailyCloseoutReceipt(
 
     lines.push(divider);
     lines.push(centerLine('END OF X-READ SUMMARY', cols));
+
+    return lines.join('\n');
+}
+
+const SLIP_METHOD_LABELS: Record<string, string> = {
+    cash: 'Cash',
+    gcash: 'GCash',
+    card: 'Card',
+    bank_transfer: 'Bank Transfer',
+    hmo: 'HMO / Payer',
+};
+
+export function formatSlipMethodLabel(
+    method: string,
+    paymentMethods?: Record<string, string>,
+): string {
+    return (
+        paymentMethods?.[method] ??
+        SLIP_METHOD_LABELS[method] ??
+        method.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+    );
+}
+
+/**
+ * Pure-ASCII ESC/POS Counter Checkout Order / Acknowledgment Slip tape
+ * constrained to 58mm (32 cols) or 80mm (48 cols).
+ */
+export function buildCounterOrderSlipTape(
+    sale: CounterSaleRecord,
+    organization: OrganizationRecord | null,
+    width: ThermalPaperWidth,
+    paymentMethods?: Record<string, string>,
+): string {
+    const cols = paperColumns(width);
+    const divider = '-'.repeat(cols);
+    const currency = organization?.defaultCurrency || 'PHP';
+    const lines: string[] = [];
+
+    for (const line of wrapReceiptText(organization?.name ?? 'Folix', cols)) {
+        lines.push(centerLine(line, cols));
+    }
+    if (organization?.address) {
+        for (const line of wrapReceiptText(organization.address, cols)) {
+            lines.push(centerLine(line, cols));
+        }
+    }
+    if (organization?.phone) {
+        lines.push(centerLine(organization.phone, cols));
+    }
+    lines.push(
+        centerLine(
+            sale.taxStatusSnapshot === 'vat' ? 'VAT-Registered' : 'Non-VAT',
+            cols,
+        ),
+    );
+    lines.push(divider);
+
+    for (const line of wrapReceiptText(ORDER_SLIP_TITLE, cols)) {
+        lines.push(centerLine(line, cols));
+    }
+
+    const isProvisional = !sale.slipNumber?.trim();
+    if (isProvisional) {
+        lines.push(centerLine('[PROVISIONAL - OFFLINE]', cols));
+    }
+    if (sale.status === 'voided') {
+        lines.push(centerLine('*** VOIDED ***', cols));
+        if (sale.voidReason) {
+            for (const line of wrapReceiptText(
+                `Reason: ${sale.voidReason}`,
+                cols,
+            )) {
+                lines.push(line);
+            }
+        }
+    }
+    lines.push(divider);
+
+    const slipNo =
+        sale.slipNumber?.trim() || sale.provisionalSlipNumber || 'PENDING';
+    lines.push(twoColLine('Slip #', slipNo, cols));
+    lines.push(
+        twoColLine(
+            'Date',
+            new Date(sale.completedAt).toLocaleString('en-PH', {
+                year: 'numeric',
+                month: 'short',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+            }),
+            cols,
+        ),
+    );
+    if (sale.cashierName) {
+        lines.push(twoColLine('Cashier', sale.cashierName, cols));
+    }
+    lines.push(
+        twoColLine('Client', sale.clientName ?? 'Walk-In Customer', cols),
+    );
+    lines.push(divider);
+
+    for (const item of sale.items) {
+        lines.push(
+            twoColLine(
+                item.description,
+                formatAsciiCurrency(item.lineTotalCentavos, currency),
+                cols,
+            ),
+        );
+        const detail =
+            item.itemType === 'service_record'
+                ? '  Visit balance settlement'
+                : `  ${item.quantity} x ${formatAsciiCurrency(item.unitPriceCentavos, currency)}`;
+        for (const line of wrapReceiptText(detail, cols)) {
+            lines.push(line);
+        }
+    }
+    lines.push(divider);
+
+    if (sale.retailGrossCentavos > 0) {
+        lines.push(
+            twoColLine(
+                'Retail Subtotal',
+                formatAsciiCurrency(sale.retailGrossCentavos, currency),
+                cols,
+            ),
+        );
+    }
+    if (sale.retailVatExemptCentavos > 0) {
+        lines.push(
+            twoColLine(
+                'Less 12% VAT',
+                `-${formatAsciiCurrency(sale.retailVatExemptCentavos, currency)}`,
+                cols,
+            ),
+        );
+    }
+    if (sale.retailDiscountCentavos > 0) {
+        const badge = formatDiscountBadgeLabel(
+            sale.discountType,
+            sale.discountValue,
+            sale.retailDiscountCentavos,
+            currency,
+        );
+        lines.push(
+            twoColLine(
+                badge ? `Less ${badge}` : 'Less Discount',
+                `-${formatAsciiCurrency(sale.retailDiscountCentavos, currency)}`,
+                cols,
+            ),
+        );
+    }
+    if (sale.oscaPwdId) {
+        lines.push(twoColLine('OSCA/PWD ID', sale.oscaPwdId, cols));
+    }
+    if (sale.serviceSettlementCentavos > 0) {
+        lines.push(
+            twoColLine(
+                'Visits Settled',
+                formatAsciiCurrency(sale.serviceSettlementCentavos, currency),
+                cols,
+            ),
+        );
+    }
+    lines.push(
+        twoColLine(
+            'GRAND TOTAL',
+            formatAsciiCurrency(sale.grandTotalCentavos, currency),
+            cols,
+        ),
+    );
+    lines.push(divider);
+
+    for (const pay of sale.payments) {
+        const label = formatSlipMethodLabel(
+            pay.method,
+            paymentMethods,
+        ).toUpperCase();
+        lines.push(
+            twoColLine(
+                label,
+                formatAsciiCurrency(pay.amountCentavos, currency),
+                cols,
+            ),
+        );
+        if (
+            pay.method === 'cash' &&
+            pay.tenderedCentavos !== null &&
+            pay.tenderedCentavos > pay.amountCentavos
+        ) {
+            lines.push(
+                twoColLine(
+                    '  Tendered',
+                    formatAsciiCurrency(pay.tenderedCentavos, currency),
+                    cols,
+                ),
+            );
+        }
+        if (pay.referenceNo) {
+            lines.push(twoColLine('  Ref #', pay.referenceNo, cols));
+        }
+    }
+    if (sale.changeCentavos > 0) {
+        lines.push(
+            twoColLine(
+                'CHANGE',
+                formatAsciiCurrency(sale.changeCentavos, currency),
+                cols,
+            ),
+        );
+    }
+
+    lines.push(divider);
+    for (const line of wrapReceiptText(ORDER_SLIP_EOPT_NOTICE, cols)) {
+        lines.push(centerLine(line, cols));
+    }
 
     return lines.join('\n');
 }

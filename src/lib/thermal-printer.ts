@@ -4,6 +4,7 @@ import {
 } from 'tauri-plugin-thermal-printer';
 
 import {
+    buildCounterOrderSlipTape,
     buildDailyCloseoutReceipt,
     buildRawTapeThermalPrintJob,
     buildReceiptFromPayment,
@@ -14,6 +15,7 @@ import {
 import { isTauriRuntime } from '@/lib/tauri-db';
 import { toast } from '@/stores/toast-store';
 import type {
+    CounterSaleRecord,
     DeviceSettings,
     OrganizationRecord,
     PaymentRow,
@@ -136,5 +138,67 @@ export async function printDailyCloseoutWithFallback({
             err instanceof Error ? err.message : String(err ?? 'Unknown error');
         toast.warning('Thermal print failed — opened print dialog', reason);
         onFallbackPrint();
+    }
+}
+
+/**
+ * Sends a Counter Checkout Order / Acknowledgment Slip directly to the ESC/POS
+ * thermal printer when enabled, kicking the cash drawer if ANY payment row in
+ * the slip (including Cash + GCash splits) is Cash. Falls back cleanly to the
+ * light-mode OrderSlipDialog when thermal mode is off or printing fails.
+ */
+export async function printCounterOrderSlipWithFallback({
+    sale,
+    organization,
+    paymentMethods,
+    settings,
+    onFallbackOpen,
+}: {
+    sale: CounterSaleRecord;
+    organization: OrganizationRecord | null;
+    paymentMethods?: Record<string, string>;
+    settings: DeviceSettings;
+    onFallbackOpen: (sale: CounterSaleRecord) => void;
+}): Promise<void> {
+    if (settings.printMode !== 'thermal') {
+        onFallbackOpen(sale);
+        return;
+    }
+
+    const target = resolvePrinterTarget(settings);
+    if (!target || !isTauriRuntime()) {
+        toast.warning(
+            'Thermal printer unavailable — opened slip preview',
+            'Select a printer in Device & Hardware to enable silent printing.',
+        );
+        onFallbackOpen(sale);
+        return;
+    }
+
+    try {
+        const tape = buildCounterOrderSlipTape(
+            sale,
+            organization,
+            settings.paperWidth,
+            paymentMethods,
+        );
+        const hasCashTender = sale.payments.some(
+            (p) => p.method.toLowerCase() === 'cash',
+        );
+        const job = buildRawTapeThermalPrintJob(
+            tape,
+            target,
+            settings,
+            hasCashTender,
+        );
+        await print_thermal_printer(job);
+        const slipNo =
+            sale.slipNumber?.trim() || sale.provisionalSlipNumber || 'Slip';
+        toast.success(`${slipNo} printed`, `Sent to ${target}.`);
+    } catch (err) {
+        const reason =
+            err instanceof Error ? err.message : String(err ?? 'Unknown error');
+        toast.warning('Thermal print failed — opened slip preview', reason);
+        onFallbackOpen(sale);
     }
 }
