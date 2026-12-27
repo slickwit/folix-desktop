@@ -13,6 +13,7 @@ import {
     LogOut,
     Monitor,
     Moon,
+    Package,
     RefreshCw,
     Search,
     Settings2,
@@ -86,7 +87,8 @@ export function FrontDeskShell() {
     const navigate = useNavigate();
     const queryClient = useQueryClient();
     const { theme, cycleTheme } = useTheme();
-    const { organization, labels } = useTerminology();
+    const { organization, labels, enabledModules } = useTerminology();
+    const retailInventoryActive = enabledModules.includes('retail_inventory');
 
     const {
         isOnline,
@@ -162,6 +164,7 @@ export function FrontDeskShell() {
                     '3': '/records',
                     '4': '/payments',
                     '5': '/sync',
+                    ...(retailInventoryActive ? { '6': '/inventory' } : {}),
                 };
                 const targetRoute = routes[event.key];
                 if (targetRoute) {
@@ -198,7 +201,7 @@ export function FrontDeskShell() {
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [blockingSync, navigate, triggerBlockingSync]);
+    }, [blockingSync, navigate, triggerBlockingSync, retailInventoryActive]);
 
     const navItems: NavItem[] = [
         {
@@ -234,15 +237,28 @@ export function FrontDeskShell() {
         },
     ];
 
+    const retailItems: NavItem[] = retailInventoryActive
+        ? [
+              {
+                  to: '/inventory',
+                  label: 'Inventory',
+                  title: 'Inventory & Stock Ledger',
+                  icon: Package,
+              },
+          ]
+        : [];
+
+    const allNavItems = [...navItems, ...retailItems];
+
     const pageTitle = (() => {
         if (location.pathname.startsWith('/device')) {
             return 'Device & Hardware';
         }
-        const exact = navItems.find((item) => item.to === location.pathname);
+        const exact = allNavItems.find((item) => item.to === location.pathname);
         if (exact) {
             return exact.title;
         }
-        const prefix = navItems.find(
+        const prefix = allNavItems.find(
             (item) => item.to !== '/' && location.pathname.startsWith(item.to),
         );
         return prefix?.title ?? 'Front Desk';
@@ -393,6 +409,47 @@ export function FrontDeskShell() {
                             </NavLink>
                         );
                     })}
+
+                    {retailItems.length > 0 && (
+                        <div className="mt-3 space-y-1">
+                            {collapsed ? (
+                                <Separator className="my-2 bg-sidebar-border" />
+                            ) : (
+                                <p className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
+                                    Retail
+                                </p>
+                            )}
+                            {retailItems.map((item) => {
+                                const Icon = item.icon;
+                                return (
+                                    <NavLink
+                                        key={item.to}
+                                        to={item.to}
+                                        title={
+                                            collapsed ? item.label : undefined
+                                        }
+                                        className={({ isActive }) =>
+                                            cn(
+                                                'flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-sm font-medium transition-colors',
+                                                collapsed &&
+                                                    'justify-center px-0',
+                                                isActive
+                                                    ? 'bg-sidebar-accent text-sidebar-accent-foreground'
+                                                    : 'text-sidebar-foreground hover:bg-muted/80 hover:text-foreground',
+                                            )
+                                        }
+                                    >
+                                        <Icon className="size-4 shrink-0" />
+                                        {!collapsed && (
+                                            <span className="flex-1 truncate">
+                                                {item.label}
+                                            </span>
+                                        )}
+                                    </NavLink>
+                                );
+                            })}
+                        </div>
+                    )}
                 </nav>
 
                 <Separator className="bg-sidebar-border" />
@@ -503,46 +560,51 @@ export function FrontDeskShell() {
             </aside>
 
             <div className="flex min-w-0 flex-1 flex-col">
-                <header className="no-print flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/80 px-5 backdrop-blur-xs">
-                    <div className="flex min-w-0 items-center gap-3">
+                <header className="no-print flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/80 px-4 backdrop-blur-xs lg:gap-3 lg:px-5">
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
                         <h1 className="truncate text-base font-semibold tracking-tight text-foreground">
                             {pageTitle}
                         </h1>
                         {syncStatusMessage && (
                             <Badge
                                 variant="tag"
-                                className="hidden max-w-xs truncate xl:inline-flex"
+                                className="hidden max-w-[200px] truncate xl:inline-flex"
                             >
                                 {syncStatusMessage}
                             </Badge>
                         )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-1.5 lg:gap-2">
                         <Button
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="hidden text-muted-foreground md:inline-flex"
+                            className="px-2 text-muted-foreground lg:px-2.5"
                             onClick={() => setPaletteOpen(true)}
+                            aria-label="Search (Ctrl+K)"
+                            title="Search (Ctrl+K)"
                         >
                             <Search className="size-3.5" />
-                            <span>Search...</span>
-                            <kbd className="ml-1 rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px]">
+                            <span className="hidden lg:inline">Search...</span>
+                            <kbd className="ml-1 hidden rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px] lg:inline">
                                 Ctrl+K
                             </kbd>
                         </Button>
 
                         <Badge
                             variant={isOnline ? 'success' : 'danger'}
-                            className="gap-1.5"
+                            className="gap-1 px-2 lg:gap-1.5 lg:px-2.5"
+                            title={isOnline ? 'Online' : 'Offline'}
                         >
                             {isOnline ? (
                                 <Wifi className="size-3" />
                             ) : (
                                 <WifiOff className="size-3" />
                             )}
-                            {isOnline ? 'Online' : 'Offline'}
+                            <span className="hidden md:inline">
+                                {isOnline ? 'Online' : 'Offline'}
+                            </span>
                         </Badge>
 
                         <Link
@@ -559,6 +621,7 @@ export function FrontDeskShell() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            className="shrink-0"
                             disabled={!isOnline || isSyncing || authExpired}
                             onClick={() => void triggerBlockingSync()}
                         >
@@ -568,7 +631,7 @@ export function FrontDeskShell() {
                                     isSyncing && 'animate-spin',
                                 )}
                             />
-                            {isSyncing ? 'Syncing...' : 'Sync Now'}
+                            <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
                         </Button>
                     </div>
                 </header>

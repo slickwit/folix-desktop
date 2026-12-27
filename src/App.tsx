@@ -45,6 +45,11 @@ const DeviceSettingsPage = lazy(() =>
         default: m.DeviceSettingsPage,
     })),
 );
+const InventoryPage = lazy(() =>
+    import('@/pages/inventory-page').then((m) => ({
+        default: m.InventoryPage,
+    })),
+);
 
 function RouteLoadingFallback() {
     return (
@@ -259,6 +264,14 @@ function AppRoutes() {
                         element={
                             <Suspense fallback={<RouteLoadingFallback />}>
                                 <SyncQueuePage />
+                            </Suspense>
+                        }
+                    />
+                    <Route
+                        path="inventory"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <InventoryPage />
                             </Suspense>
                         }
                     />

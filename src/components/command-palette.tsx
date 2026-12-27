@@ -5,6 +5,7 @@ import {
     ClipboardList,
     CreditCard,
     Keyboard,
+    Package,
     Plus,
     RefreshCw,
     Search,
@@ -26,11 +27,15 @@ import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { useTerminology } from '@/hooks/use-workspace';
 import { runBidirectionalSync } from '@/lib/sync-engine';
-import { listAppointments, listClients } from '@/lib/tauri-db';
+import { listAppointments, listClients, listProducts } from '@/lib/tauri-db';
 import { cn } from '@/lib/utils';
 import { useSyncStore } from '@/stores/sync-store';
 import { toast } from '@/stores/toast-store';
-import type { AppointmentRecord, ClientRecord } from '@/types/folix';
+import type {
+    AppointmentRecord,
+    ClientRecord,
+    ProductRecord,
+} from '@/types/folix';
 
 type PaletteItem = {
     id: string;
@@ -66,12 +71,14 @@ export function CommandPalette({
     const navigate = useNavigate();
     const queryClient = useQueryClient();
     const { cycleTheme } = useTheme();
-    const { labels } = useTerminology();
+    const { labels, enabledModules } = useTerminology();
+    const retailInventoryActive = enabledModules.includes('retail_inventory');
     const { isOnline } = useSyncStore();
 
     const [query, setQuery] = useState('');
     const [clients, setClients] = useState<ClientRecord[]>([]);
     const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
+    const [products, setProducts] = useState<ProductRecord[]>([]);
     const [activeIndex, setActiveIndex] = useState(0);
     const inputRef = useRef<HTMLInputElement>(null);
 
@@ -97,12 +104,16 @@ export function CommandPalette({
                     datePrefix: todayDateString(),
                     search: term,
                 }).catch(() => []),
-            ]).then(([c, a]) => {
+                retailInventoryActive
+                    ? listProducts({ search: term }).catch(() => [])
+                    : Promise.resolve([]),
+            ]).then(([c, a, p]) => {
                 if (cancelled) {
                     return;
                 }
                 setClients(c.slice(0, 6));
                 setAppointments(a.slice(0, 6));
+                setProducts(p.slice(0, 6));
                 setActiveIndex(0);
             });
         }, 150);
@@ -111,7 +122,7 @@ export function CommandPalette({
             cancelled = true;
             window.clearTimeout(timer);
         };
-    }, [open, query]);
+    }, [open, query, retailInventoryActive]);
 
     const items = useMemo<PaletteItem[]>(() => {
         const lower = query.trim().toLowerCase();
@@ -165,6 +176,18 @@ export function CommandPalette({
                     void runBidirectionalSync(queryClient);
                 },
             },
+            ...(retailInventoryActive
+                ? [
+                      {
+                          id: 'act-inventory',
+                          group: 'Quick Actions',
+                          label: 'Open Retail Inventory',
+                          badge: 'Alt+6',
+                          icon: Package,
+                          action: () => navigate('/inventory'),
+                      },
+                  ]
+                : []),
             {
                 id: 'act-device',
                 group: 'Quick Actions',
@@ -215,11 +238,38 @@ export function CommandPalette({
             action: () => navigate('/'),
         }));
 
-        return [...quickActions, ...clientItems, ...apptItems];
+        const productItems: PaletteItem[] = retailInventoryActive
+            ? products.map((p) => ({
+                  id: `product-${p.id}`,
+                  group: 'Products',
+                  label: p.name,
+                  subtitle:
+                      [
+                          p.sku ? `SKU: ${p.sku}` : null,
+                          p.barcode ? `Barcode: ${p.barcode}` : null,
+                      ]
+                          .filter(Boolean)
+                          .join(' · ') ||
+                      p.category ||
+                      undefined,
+                  badge: p.trackInventory
+                      ? `${p.stockOnHand} ${p.unit}`
+                      : 'Untracked',
+                  icon: Package,
+                  action: () =>
+                      navigate(
+                          `/inventory?productId=${encodeURIComponent(p.id)}`,
+                      ),
+              }))
+            : [];
+
+        return [...quickActions, ...clientItems, ...productItems, ...apptItems];
     }, [
         query,
         clients,
         appointments,
+        products,
+        retailInventoryActive,
         labels,
         isOnline,
         navigate,
