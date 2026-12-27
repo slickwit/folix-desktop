@@ -14,7 +14,8 @@ import {
     markOutboxItemsFailed,
 } from '@/lib/tauri-db';
 import { useSyncStore } from '@/stores/sync-store';
-import type { SyncOperationWire } from '@/types/folix';
+import { toast } from '@/stores/toast-store';
+import type { StockWarning, SyncOperationWire } from '@/types/folix';
 
 export const SYNC_QUERY_KEYS = [
     ['workspace-snapshot'],
@@ -23,6 +24,9 @@ export const SYNC_QUERY_KEYS = [
     ['client-detail'],
     ['service-records'],
     ['payments'],
+    ['products'],
+    ['inventory-summary'],
+    ['product-detail'],
     ['sync-outbox'],
     ['app-bootstrap'],
 ] as const;
@@ -31,6 +35,7 @@ export type SyncRunOutcome = {
     status: 'synced' | 'skipped' | 'auth_expired' | 'error';
     pushed: number;
     conflicts: number;
+    stockWarnings?: StockWarning[];
     message?: string;
 };
 
@@ -88,6 +93,7 @@ async function executeSync(
 
     let pushed = 0;
     let conflicts = 0;
+    const stockWarnings: StockWarning[] = [];
     let pendingKeys: string[] = [];
 
     try {
@@ -127,6 +133,41 @@ async function executeSync(
                 (r) => r.status === 'conflict',
             ).length;
 
+            for (const res of pushResponse.results) {
+                if (
+                    res.status === 'applied' &&
+                    res.entity_type === 'counter_sale' &&
+                    res.record &&
+                    Array.isArray(res.record.stock_warnings)
+                ) {
+                    for (const raw of res.record.stock_warnings) {
+                        if (
+                            raw &&
+                            typeof raw === 'object' &&
+                            typeof (raw as Record<string, unknown>)
+                                .product_id === 'string'
+                        ) {
+                            const entry = raw as Record<string, unknown>;
+                            stockWarnings.push({
+                                productId: entry.product_id as string,
+                                productName:
+                                    typeof entry.product_name === 'string'
+                                        ? entry.product_name
+                                        : 'Product',
+                                sku:
+                                    typeof entry.sku === 'string'
+                                        ? entry.sku
+                                        : null,
+                                stockOnHand:
+                                    typeof entry.stock_on_hand === 'number'
+                                        ? entry.stock_on_hand
+                                        : 0,
+                            });
+                        }
+                    }
+                }
+            }
+
             await applySyncResults(
                 pushResponse.results,
                 pushResponse.server_time,
@@ -153,6 +194,16 @@ async function executeSync(
         await useSyncStore.getState().refreshBootstrap();
         await invalidateWorkspaceQueries(queryClient);
 
+        if (stockWarnings.length > 0) {
+            useSyncStore.getState().setLastStockWarnings(stockWarnings);
+            toast.warning(
+                `${stockWarnings.length} product${stockWarnings.length === 1 ? '' : 's'} went negative after sync`,
+                stockWarnings
+                    .map((w) => `${w.productName} (${w.stockOnHand})`)
+                    .join(', '),
+            );
+        }
+
         const msg =
             conflicts > 0
                 ? `Synced with ${conflicts} conflict${conflicts === 1 ? '' : 's'}`
@@ -163,7 +214,13 @@ async function executeSync(
         useSyncStore.getState().setSyncStatusMessage(msg);
         useSyncStore.getState().setAuthExpired(false);
 
-        return { status: 'synced', pushed, conflicts, message: msg };
+        return {
+            status: 'synced',
+            pushed,
+            conflicts,
+            stockWarnings,
+            message: msg,
+        };
     } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
             useSyncStore.getState().setAuthExpired(true);

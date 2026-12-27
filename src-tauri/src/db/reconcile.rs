@@ -15,8 +15,21 @@ fn json_i64(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
+fn json_i64_opt(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(|v| v.as_i64())
+}
+
 fn json_f64_opt(value: &Value, key: &str) -> Option<f64> {
     value.get(key).and_then(|v| v.as_f64())
+}
+
+fn resolve_org_id_tx(tx: &Transaction<'_>) -> String {
+    tx.query_row("SELECT id FROM organization_cache LIMIT 1", [], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .unwrap_or(None)
+    .unwrap_or_default()
 }
 
 fn json_bool(value: &Value, key: &str, default: bool) -> bool {
@@ -353,6 +366,7 @@ fn upsert_service_record_tx(
 fn upsert_payment_tx(tx: &Transaction<'_>, p: &Value, force_synced: bool) -> Result<(), String> {
     let id = json_str(p, "id").ok_or_else(|| "Payment payload missing id.".to_string())?;
     let service_record_id = json_str(p, "service_record_id").unwrap_or_default();
+    let counter_sale_id = json_str(p, "counter_sale_id");
     let client_id = json_str(p, "client_id").unwrap_or_default();
     let amount_centavos = json_i64(p, "amount_centavos");
     let currency = json_str(p, "currency").unwrap_or_else(|| "PHP".to_string());
@@ -370,12 +384,13 @@ fn upsert_payment_tx(tx: &Transaction<'_>, p: &Value, force_synced: bool) -> Res
 
     let sql = if force_synced {
         "INSERT INTO payments_cache (
-            id, service_record_id, client_id, amount_centavos, currency, method,
+            id, service_record_id, counter_sale_id, client_id, amount_centavos, currency, method,
             status, payer_type, payer_name, provider_reference, provisional_receipt_no,
             official_receipt_no, paid_at, sync_state, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'synced', ?14)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'synced', ?15)
          ON CONFLICT(id) DO UPDATE SET
             service_record_id = excluded.service_record_id,
+            counter_sale_id = excluded.counter_sale_id,
             client_id = excluded.client_id,
             amount_centavos = excluded.amount_centavos,
             currency = excluded.currency,
@@ -391,12 +406,13 @@ fn upsert_payment_tx(tx: &Transaction<'_>, p: &Value, force_synced: bool) -> Res
             updated_at = excluded.updated_at"
     } else {
         "INSERT INTO payments_cache (
-            id, service_record_id, client_id, amount_centavos, currency, method,
+            id, service_record_id, counter_sale_id, client_id, amount_centavos, currency, method,
             status, payer_type, payer_name, provider_reference, provisional_receipt_no,
             official_receipt_no, paid_at, sync_state, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'synced', ?14)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'synced', ?15)
          ON CONFLICT(id) DO UPDATE SET
             service_record_id = excluded.service_record_id,
+            counter_sale_id = excluded.counter_sale_id,
             client_id = excluded.client_id,
             amount_centavos = excluded.amount_centavos,
             currency = excluded.currency,
@@ -418,6 +434,7 @@ fn upsert_payment_tx(tx: &Transaction<'_>, p: &Value, force_synced: bool) -> Res
         params![
             id,
             service_record_id,
+            counter_sale_id,
             client_id,
             amount_centavos,
             currency,
@@ -433,6 +450,440 @@ fn upsert_payment_tx(tx: &Transaction<'_>, p: &Value, force_synced: bool) -> Res
         ],
     )
     .map_err(|err| format!("Failed upserting payments_cache: {err}"))?;
+
+    Ok(())
+}
+
+fn upsert_product_tx(
+    tx: &Transaction<'_>,
+    org_id: &str,
+    p: &Value,
+    force_stock_update: bool,
+) -> Result<(), String> {
+    let id = json_str(p, "id").ok_or_else(|| "Product payload missing id.".to_string())?;
+    let name = json_str(p, "name").unwrap_or_default();
+    let sku = json_str(p, "sku");
+    let barcode = json_str(p, "barcode");
+    let category = json_str(p, "category");
+    let unit = json_str(p, "unit").unwrap_or_else(|| "pcs".to_string());
+    let cost_price_centavos = json_i64_opt(p, "cost_price_centavos");
+    let selling_price_centavos = json_i64(p, "selling_price_centavos");
+    let track_inventory = if json_bool(p, "track_inventory", true) {
+        1
+    } else {
+        0
+    };
+    let stock_on_hand = json_i64(p, "stock_on_hand");
+    let low_stock_threshold = json_i64(p, "low_stock_threshold");
+    let is_active = if json_bool(p, "is_active", true) {
+        1
+    } else {
+        0
+    };
+    let notes = json_str(p, "notes");
+    let updated_at = json_str(p, "updated_at").unwrap_or_else(|| Utc::now().to_rfc3339());
+
+    let effective_stock = if !force_stock_update {
+        let has_pending_movement: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM inventory_movements_cache
+                    WHERE product_id = ?1 AND sync_status = 'pending'
+                )",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+
+        if has_pending_movement {
+            tx.query_row(
+                "SELECT stock_on_hand FROM products_cache WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(stock_on_hand)
+        } else {
+            stock_on_hand
+        }
+    } else {
+        stock_on_hand
+    };
+
+    tx.execute(
+        "INSERT INTO products_cache (
+            id, organization_id, name, sku, barcode, category, unit,
+            cost_price_centavos, selling_price_centavos, track_inventory,
+            stock_on_hand, low_stock_threshold, is_active, notes, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(id) DO UPDATE SET
+            organization_id = CASE WHEN excluded.organization_id != '' THEN excluded.organization_id ELSE products_cache.organization_id END,
+            name = excluded.name,
+            sku = excluded.sku,
+            barcode = excluded.barcode,
+            category = excluded.category,
+            unit = excluded.unit,
+            cost_price_centavos = excluded.cost_price_centavos,
+            selling_price_centavos = excluded.selling_price_centavos,
+            track_inventory = excluded.track_inventory,
+            stock_on_hand = excluded.stock_on_hand,
+            low_stock_threshold = excluded.low_stock_threshold,
+            is_active = excluded.is_active,
+            notes = excluded.notes,
+            updated_at = excluded.updated_at",
+        params![
+            id,
+            org_id,
+            name,
+            sku,
+            barcode,
+            category,
+            unit,
+            cost_price_centavos,
+            selling_price_centavos,
+            track_inventory,
+            effective_stock,
+            low_stock_threshold,
+            is_active,
+            notes,
+            updated_at
+        ],
+    )
+    .map_err(|err| format!("Failed upserting products_cache: {err}"))?;
+
+    Ok(())
+}
+
+fn upsert_inventory_movement_tx(
+    tx: &Transaction<'_>,
+    org_id: &str,
+    m: &Value,
+    local_id_hint: Option<&str>,
+) -> Result<(), String> {
+    let server_id = json_str(m, "id").ok_or_else(|| "Movement payload missing id.".to_string())?;
+    let product_id = json_str(m, "product_id").unwrap_or_default();
+    let user_id = json_str(m, "user_id");
+    let idempotency_key =
+        json_str(m, "idempotency_key").unwrap_or_else(|| format!("srv-{server_id}"));
+    let movement_type = json_str(m, "type").unwrap_or_else(|| "adjustment".to_string());
+    let quantity_delta = json_i64(m, "quantity_delta");
+    let balance_after = json_i64(m, "balance_after");
+    let unit_cost_centavos = json_i64_opt(m, "unit_cost_centavos");
+    let reference_type = json_str(m, "reference_type");
+    let reference_id = json_str(m, "reference_id");
+    let notes = json_str(m, "notes");
+    let occurred_at = json_str(m, "occurred_at")
+        .or_else(|| json_str(m, "created_at"))
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+
+    // Prefer updating the existing local row by idempotency_key or local_id_hint
+    let updated_by_key = tx
+        .execute(
+            "UPDATE inventory_movements_cache
+             SET server_id = ?1,
+                 organization_id = CASE WHEN ?2 != '' THEN ?2 ELSE organization_id END,
+                 product_id = ?3,
+                 user_id = COALESCE(?4, user_id),
+                 type = ?5,
+                 quantity_delta = ?6,
+                 balance_after = ?7,
+                 unit_cost_centavos = COALESCE(?8, unit_cost_centavos),
+                 reference_type = COALESCE(?9, reference_type),
+                 reference_id = COALESCE(?10, reference_id),
+                 notes = COALESCE(?11, notes),
+                 occurred_at = ?12,
+                 sync_status = 'synced'
+             WHERE idempotency_key = ?13",
+            params![
+                server_id,
+                org_id,
+                product_id,
+                user_id,
+                movement_type,
+                quantity_delta,
+                balance_after,
+                unit_cost_centavos,
+                reference_type,
+                reference_id,
+                notes,
+                occurred_at,
+                idempotency_key
+            ],
+        )
+        .map_err(|err| format!("Failed updating inventory_movements_cache by key: {err}"))?;
+
+    if updated_by_key > 0 {
+        return Ok(());
+    }
+
+    if let Some(hint) = local_id_hint {
+        let updated_by_id = tx
+            .execute(
+                "UPDATE inventory_movements_cache
+                 SET server_id = ?1,
+                     balance_after = ?2,
+                     sync_status = 'synced',
+                     occurred_at = ?3
+                 WHERE id = ?4",
+                params![server_id, balance_after, occurred_at, hint],
+            )
+            .map_err(|err| format!("Failed updating inventory_movements_cache by id: {err}"))?;
+        if updated_by_id > 0 {
+            return Ok(());
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO inventory_movements_cache (
+            id, server_id, organization_id, product_id, user_id, actor_name,
+            idempotency_key, type, quantity_delta, balance_after,
+            unit_cost_centavos, reference_type, reference_id, notes,
+            occurred_at, sync_status
+         ) VALUES (?1, ?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'synced')
+         ON CONFLICT(id) DO UPDATE SET
+            server_id = excluded.server_id,
+            balance_after = excluded.balance_after,
+            sync_status = 'synced'",
+        params![
+            server_id,
+            org_id,
+            product_id,
+            user_id,
+            idempotency_key,
+            movement_type,
+            quantity_delta,
+            balance_after,
+            unit_cost_centavos,
+            reference_type,
+            reference_id,
+            notes,
+            occurred_at
+        ],
+    )
+    .map_err(|err| format!("Failed inserting inventory_movements_cache: {err}"))?;
+
+    Ok(())
+}
+
+fn upsert_counter_sale_tx(
+    tx: &Transaction<'_>,
+    org_id: &str,
+    s: &Value,
+    local_id_hint: Option<&str>,
+) -> Result<(), String> {
+    let server_id = json_str(s, "id").ok_or_else(|| "Counter sale payload missing id.".to_string())?;
+    let client_id = json_str(s, "client_id");
+    let user_id = json_str(s, "user_id");
+    let idempotency_key = json_str(s, "idempotency_key");
+    let slip_number = json_str(s, "slip_number");
+    let status = json_str(s, "status").unwrap_or_else(|| "completed".to_string());
+    let retail_gross_centavos = json_i64(s, "retail_gross_centavos");
+    let retail_vat_exempt_centavos = json_i64(s, "retail_vat_exempt_centavos");
+    let retail_discount_centavos = json_i64(s, "retail_discount_centavos");
+    let retail_net_centavos = json_i64(s, "retail_net_centavos");
+    let service_settlement_centavos = json_i64(s, "service_settlement_centavos");
+    let grand_total_centavos = json_i64(s, "grand_total_centavos");
+    let total_paid_centavos = json_i64(s, "total_paid_centavos");
+    let change_centavos = json_i64(s, "change_centavos");
+    let discount_type = json_str(s, "discount_type").unwrap_or_else(|| "none".to_string());
+    let discount_value = json_f64_opt(s, "discount_value");
+    let osca_pwd_id = json_str(s, "osca_pwd_id");
+    let tax_status_snapshot =
+        json_str(s, "tax_status_snapshot").unwrap_or_else(|| "non_vat".to_string());
+    let notes = json_str(s, "notes");
+    let completed_at = json_str(s, "completed_at").unwrap_or_else(|| Utc::now().to_rfc3339());
+    let voided_at = json_str(s, "voided_at");
+    let voided_by = json_str(s, "voided_by");
+    let void_reason = json_str(s, "void_reason");
+    let updated_at = json_str(s, "updated_at").unwrap_or_else(|| completed_at.clone());
+
+    let mut preserved_prov: Option<String> = None;
+    if let Some(hint) = local_id_hint {
+        preserved_prov = tx
+            .query_row(
+                "SELECT provisional_slip_number FROM counter_sales_cache WHERE id = ?1",
+                params![hint],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .flatten();
+
+        if hint != server_id {
+            let _ = tx.execute(
+                "DELETE FROM counter_sale_items_cache WHERE counter_sale_id = ?1",
+                params![hint],
+            );
+            let _ = tx.execute(
+                "DELETE FROM counter_sale_payments_cache WHERE counter_sale_id = ?1",
+                params![hint],
+            );
+            let _ = tx.execute("DELETE FROM counter_sales_cache WHERE id = ?1", params![hint]);
+        }
+    }
+
+    if preserved_prov.is_none()
+        && let Some(key) = idempotency_key.as_deref()
+    {
+        preserved_prov = tx
+            .query_row(
+                "SELECT provisional_slip_number FROM counter_sales_cache WHERE idempotency_key = ?1",
+                params![key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .flatten();
+
+        let _ = tx.execute(
+            "DELETE FROM counter_sales_cache WHERE idempotency_key = ?1 AND id != ?2",
+            params![key, server_id],
+        );
+    }
+
+    tx.execute(
+        "INSERT INTO counter_sales_cache (
+            id, server_id, organization_id, client_id, user_id, idempotency_key,
+            slip_number, provisional_slip_number, status,
+            retail_gross_centavos, retail_vat_exempt_centavos, retail_discount_centavos,
+            retail_net_centavos, service_settlement_centavos, grand_total_centavos,
+            total_paid_centavos, change_centavos, discount_type, discount_value,
+            osca_pwd_id, tax_status_snapshot, notes, completed_at,
+            voided_at, voided_by, void_reason, sync_status, updated_at
+         ) VALUES (
+            ?1, ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8,
+            ?9, ?10, ?11,
+            ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22,
+            ?23, ?24, ?25, 'synced', ?26
+         )
+         ON CONFLICT(id) DO UPDATE SET
+            server_id = excluded.server_id,
+            organization_id = CASE WHEN excluded.organization_id != '' THEN excluded.organization_id ELSE counter_sales_cache.organization_id END,
+            client_id = excluded.client_id,
+            user_id = excluded.user_id,
+            idempotency_key = COALESCE(excluded.idempotency_key, counter_sales_cache.idempotency_key),
+            slip_number = excluded.slip_number,
+            provisional_slip_number = COALESCE(counter_sales_cache.provisional_slip_number, excluded.provisional_slip_number),
+            status = excluded.status,
+            retail_gross_centavos = excluded.retail_gross_centavos,
+            retail_vat_exempt_centavos = excluded.retail_vat_exempt_centavos,
+            retail_discount_centavos = excluded.retail_discount_centavos,
+            retail_net_centavos = excluded.retail_net_centavos,
+            service_settlement_centavos = excluded.service_settlement_centavos,
+            grand_total_centavos = excluded.grand_total_centavos,
+            total_paid_centavos = excluded.total_paid_centavos,
+            change_centavos = excluded.change_centavos,
+            discount_type = excluded.discount_type,
+            discount_value = excluded.discount_value,
+            osca_pwd_id = excluded.osca_pwd_id,
+            tax_status_snapshot = excluded.tax_status_snapshot,
+            notes = excluded.notes,
+            completed_at = excluded.completed_at,
+            voided_at = excluded.voided_at,
+            voided_by = excluded.voided_by,
+            void_reason = excluded.void_reason,
+            sync_status = 'synced',
+            updated_at = excluded.updated_at",
+        params![
+            server_id,
+            org_id,
+            client_id,
+            user_id,
+            idempotency_key,
+            slip_number,
+            preserved_prov,
+            status,
+            retail_gross_centavos,
+            retail_vat_exempt_centavos,
+            retail_discount_centavos,
+            retail_net_centavos,
+            service_settlement_centavos,
+            grand_total_centavos,
+            total_paid_centavos,
+            change_centavos,
+            discount_type,
+            discount_value,
+            osca_pwd_id,
+            tax_status_snapshot,
+            notes,
+            completed_at,
+            voided_at,
+            voided_by,
+            void_reason,
+            updated_at
+        ],
+    )
+    .map_err(|err| format!("Failed upserting counter_sales_cache: {err}"))?;
+
+    tx.execute(
+        "DELETE FROM counter_sale_items_cache WHERE counter_sale_id = ?1",
+        params![server_id],
+    )
+    .map_err(|err| format!("Failed clearing counter_sale_items_cache: {err}"))?;
+
+    if let Some(items) = s.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(item_id) = json_str(item, "id") else {
+                continue;
+            };
+            tx.execute(
+                "INSERT INTO counter_sale_items_cache (
+                    id, counter_sale_id, item_type, product_id, service_record_id,
+                    description, sku_snapshot, unit_snapshot, quantity,
+                    unit_price_centavos, unit_cost_centavos, line_total_centavos
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    item_id,
+                    server_id,
+                    json_str(item, "item_type").unwrap_or_else(|| "product".to_string()),
+                    json_str(item, "product_id"),
+                    json_str(item, "service_record_id"),
+                    json_str(item, "description").unwrap_or_default(),
+                    json_str(item, "sku_snapshot"),
+                    json_str(item, "unit_snapshot"),
+                    json_i64(item, "quantity").max(1),
+                    json_i64(item, "unit_price_centavos"),
+                    json_i64(item, "unit_cost_centavos"),
+                    json_i64(item, "line_total_centavos")
+                ],
+            )
+            .map_err(|err| format!("Failed inserting counter_sale_items_cache: {err}"))?;
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM counter_sale_payments_cache WHERE counter_sale_id = ?1",
+        params![server_id],
+    )
+    .map_err(|err| format!("Failed clearing counter_sale_payments_cache: {err}"))?;
+
+    if let Some(payments) = s.get("payments").and_then(|v| v.as_array()) {
+        for pay in payments {
+            let Some(pay_id) = json_str(pay, "id") else {
+                continue;
+            };
+            tx.execute(
+                "INSERT INTO counter_sale_payments_cache (
+                    id, counter_sale_id, method, amount_centavos,
+                    tendered_centavos, change_centavos, reference_no
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    pay_id,
+                    server_id,
+                    json_str(pay, "method").unwrap_or_else(|| "cash".to_string()),
+                    json_i64(pay, "amount_centavos"),
+                    json_i64_opt(pay, "tendered_centavos"),
+                    json_i64(pay, "change_centavos"),
+                    json_str(pay, "reference_no")
+                ],
+            )
+            .map_err(|err| format!("Failed inserting counter_sale_payments_cache: {err}"))?;
+        }
+    }
 
     Ok(())
 }
@@ -541,6 +992,16 @@ pub fn apply_bootstrap_payload(
         upsert_payment_tx(&tx, p, false)?;
     }
 
+    let org_id = resolve_org_id_tx(&tx);
+
+    for prod in &payload.products {
+        upsert_product_tx(&tx, &org_id, prod, false)?;
+    }
+
+    for sale in &payload.counter_sales {
+        upsert_counter_sale_tx(&tx, &org_id, sale, None)?;
+    }
+
     for id in &payload.deleted_ids.providers {
         tx.execute("DELETE FROM providers_cache WHERE id = ?1", params![id])
             .map_err(|err| format!("Failed deleting provider {id}: {err}"))?;
@@ -576,6 +1037,46 @@ pub fn apply_bootstrap_payload(
             params![id],
         )
         .map_err(|err| format!("Failed deleting payment {id}: {err}"))?;
+    }
+    for id in &payload.deleted_ids.products {
+        let has_pending_movement: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM inventory_movements_cache
+                    WHERE product_id = ?1 AND sync_status = 'pending'
+                )",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+
+        if has_pending_movement {
+            tx.execute(
+                "UPDATE products_cache SET is_active = 0 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|err| format!("Failed deactivating product {id}: {err}"))?;
+        } else {
+            tx.execute("DELETE FROM products_cache WHERE id = ?1", params![id])
+                .map_err(|err| format!("Failed deleting product {id}: {err}"))?;
+        }
+    }
+    for id in &payload.deleted_ids.counter_sales {
+        tx.execute(
+            "DELETE FROM counter_sale_items_cache WHERE counter_sale_id = ?1 AND EXISTS(SELECT 1 FROM counter_sales_cache WHERE id = ?1 AND sync_status != 'pending')",
+            params![id],
+        )
+        .map_err(|err| format!("Failed deleting counter_sale_items {id}: {err}"))?;
+        tx.execute(
+            "DELETE FROM counter_sale_payments_cache WHERE counter_sale_id = ?1 AND EXISTS(SELECT 1 FROM counter_sales_cache WHERE id = ?1 AND sync_status != 'pending')",
+            params![id],
+        )
+        .map_err(|err| format!("Failed deleting counter_sale_payments {id}: {err}"))?;
+        tx.execute(
+            "DELETE FROM counter_sales_cache WHERE id = ?1 AND sync_status != 'pending'",
+            params![id],
+        )
+        .map_err(|err| format!("Failed deleting counter_sale {id}: {err}"))?;
     }
 
     tx.execute(
@@ -623,6 +1124,11 @@ fn cascade_id_remap_tx(
                 params![server_id, local_id],
             )
             .map_err(|err| format!("Failed remapping payments client_id: {err}"))?;
+            tx.execute(
+                "UPDATE counter_sales_cache SET client_id = ?1 WHERE client_id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| format!("Failed remapping counter_sales client_id: {err}"))?;
         }
         "appointment" => {
             tx.execute(
@@ -652,6 +1158,11 @@ fn cascade_id_remap_tx(
                 params![server_id, local_id],
             )
             .map_err(|err| format!("Failed remapping payments service_record_id: {err}"))?;
+            tx.execute(
+                "UPDATE counter_sale_items_cache SET service_record_id = ?1 WHERE service_record_id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| format!("Failed remapping counter_sale_items service_record_id: {err}"))?;
         }
         "payment" => {
             tx.execute(
@@ -659,6 +1170,28 @@ fn cascade_id_remap_tx(
                 params![server_id, local_id],
             )
             .map_err(|err| format!("Failed remapping payment PK: {err}"))?;
+        }
+        "counter_sale" => {
+            tx.execute(
+                "UPDATE counter_sales_cache SET id = ?1, server_id = ?1 WHERE id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| format!("Failed remapping counter_sale PK: {err}"))?;
+            tx.execute(
+                "UPDATE counter_sale_items_cache SET counter_sale_id = ?1 WHERE counter_sale_id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| format!("Failed remapping counter_sale_items counter_sale_id: {err}"))?;
+            tx.execute(
+                "UPDATE counter_sale_payments_cache SET counter_sale_id = ?1 WHERE counter_sale_id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| format!("Failed remapping counter_sale_payments counter_sale_id: {err}"))?;
+            tx.execute(
+                "UPDATE payments_cache SET counter_sale_id = ?1 WHERE counter_sale_id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| format!("Failed remapping payments counter_sale_id: {err}"))?;
         }
         _ => {}
     }
@@ -752,11 +1285,73 @@ pub fn apply_sync_results(
                 if let Some(record) = &result.record
                     && !record.is_null()
                 {
+                    let org_id = resolve_org_id_tx(&tx);
                     match result.entity_type.as_str() {
                         "client" => upsert_client_tx(&tx, record, true)?,
                         "appointment" => upsert_appointment_tx(&tx, record, true)?,
                         "service_record" => upsert_service_record_tx(&tx, record, true)?,
                         "payment" => upsert_payment_tx(&tx, record, true)?,
+                        "inventory_movement" => {
+                            if let Some(movement) =
+                                record.get("movement").filter(|v| v.is_object())
+                            {
+                                upsert_inventory_movement_tx(
+                                    &tx,
+                                    &org_id,
+                                    movement,
+                                    Some(&result.local_id),
+                                )?;
+                            }
+                            if let Some(product) =
+                                record.get("product").filter(|v| v.is_object())
+                            {
+                                upsert_product_tx(&tx, &org_id, product, true)?;
+                            }
+                        }
+                        "counter_sale" => {
+                            if let Some(sale) =
+                                record.get("counter_sale").filter(|v| v.is_object())
+                            {
+                                upsert_counter_sale_tx(
+                                    &tx,
+                                    &org_id,
+                                    sale,
+                                    Some(&result.local_id),
+                                )?;
+                            }
+                            if let Some(linked_payments) =
+                                record.get("linked_payments").and_then(|v| v.as_array())
+                            {
+                                for pay in linked_payments {
+                                    upsert_payment_tx(&tx, pay, true)?;
+                                }
+                            }
+                            if let Some(restocked) =
+                                record.get("restocked_products").and_then(|v| v.as_array())
+                            {
+                                for prod in restocked {
+                                    upsert_product_tx(&tx, &org_id, prod, true)?;
+                                }
+                            }
+                            if let Some(warnings) =
+                                record.get("stock_warnings").and_then(|v| v.as_array())
+                            {
+                                for warning in warnings {
+                                    if let (Some(pid), Some(stock)) = (
+                                        json_str(warning, "product_id"),
+                                        json_i64_opt(warning, "stock_on_hand"),
+                                    ) {
+                                        tx.execute(
+                                            "UPDATE products_cache SET stock_on_hand = ?1 WHERE id = ?2",
+                                            params![stock, pid],
+                                        )
+                                        .map_err(|err| {
+                                            format!("Failed applying stock warning balance for {pid}: {err}")
+                                        })?;
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -805,6 +1400,8 @@ pub fn apply_sync_results(
                     ],
                 )
                 .map_err(|err| format!("Failed marking outbox rejection: {err}"))?;
+
+                mark_entity_sync_state_tx(&tx, &result.entity_type, &result.local_id, "failed")?;
             }
         }
     }
@@ -832,17 +1429,53 @@ fn mark_entity_sync_state_tx(
     entity_id: &str,
     sync_state: &str,
 ) -> Result<(), String> {
-    let table = match entity_type {
-        "client" => "clients_cache",
-        "appointment" => "appointments_cache",
-        "service_record" => "service_records_cache",
-        "payment" => "payments_cache",
-        _ => return Ok(()),
-    };
-
-    let sql = format!("UPDATE {table} SET sync_state = ?1 WHERE id = ?2");
-    tx.execute(&sql, params![sync_state, entity_id])
-        .map_err(|err| format!("Failed updating {table} sync_state: {err}"))?;
+    match entity_type {
+        "client" => {
+            tx.execute(
+                "UPDATE clients_cache SET sync_state = ?1 WHERE id = ?2",
+                params![sync_state, entity_id],
+            )
+            .map_err(|err| format!("Failed updating clients_cache sync_state: {err}"))?;
+        }
+        "appointment" => {
+            tx.execute(
+                "UPDATE appointments_cache SET sync_state = ?1 WHERE id = ?2",
+                params![sync_state, entity_id],
+            )
+            .map_err(|err| format!("Failed updating appointments_cache sync_state: {err}"))?;
+        }
+        "service_record" => {
+            tx.execute(
+                "UPDATE service_records_cache SET sync_state = ?1 WHERE id = ?2",
+                params![sync_state, entity_id],
+            )
+            .map_err(|err| format!("Failed updating service_records_cache sync_state: {err}"))?;
+        }
+        "payment" => {
+            tx.execute(
+                "UPDATE payments_cache SET sync_state = ?1 WHERE id = ?2",
+                params![sync_state, entity_id],
+            )
+            .map_err(|err| format!("Failed updating payments_cache sync_state: {err}"))?;
+        }
+        "inventory_movement" => {
+            tx.execute(
+                "UPDATE inventory_movements_cache SET sync_status = ?1 WHERE id = ?2",
+                params![sync_state, entity_id],
+            )
+            .map_err(|err| {
+                format!("Failed updating inventory_movements_cache sync_status: {err}")
+            })?;
+        }
+        "counter_sale" => {
+            tx.execute(
+                "UPDATE counter_sales_cache SET sync_status = ?1 WHERE id = ?2",
+                params![sync_state, entity_id],
+            )
+            .map_err(|err| format!("Failed updating counter_sales_cache sync_status: {err}"))?;
+        }
+        _ => {}
+    }
 
     Ok(())
 }
@@ -948,6 +1581,32 @@ pub fn discard_conflict_item(conn: &mut Connection, outbox_id: &str) -> Result<(
             "client" => {
                 tx.execute("DELETE FROM clients_cache WHERE id = ?1", params![entity_id])
                     .map_err(|err| format!("Failed deleting conflicted client: {err}"))?;
+            }
+            "inventory_movement" => {
+                tx.execute(
+                    "DELETE FROM inventory_movements_cache WHERE id = ?1",
+                    params![entity_id],
+                )
+                .map_err(|err| format!("Failed deleting conflicted inventory movement: {err}"))?;
+            }
+            "counter_sale" => {
+                tx.execute(
+                    "DELETE FROM counter_sale_items_cache WHERE counter_sale_id = ?1",
+                    params![entity_id],
+                )
+                .map_err(|err| format!("Failed deleting conflicted counter sale items: {err}"))?;
+                tx.execute(
+                    "DELETE FROM counter_sale_payments_cache WHERE counter_sale_id = ?1",
+                    params![entity_id],
+                )
+                .map_err(|err| {
+                    format!("Failed deleting conflicted counter sale payments: {err}")
+                })?;
+                tx.execute(
+                    "DELETE FROM counter_sales_cache WHERE id = ?1",
+                    params![entity_id],
+                )
+                .map_err(|err| format!("Failed deleting conflicted counter sale: {err}"))?;
             }
             _ => {}
         }
@@ -1342,5 +2001,412 @@ mod tests {
             )
             .expect("count deleted payment");
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn v2_to_v3_migration_preserves_existing_rows_and_adds_retail_tables() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+             CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE clients_cache (id TEXT PRIMARY KEY, full_name TEXT NOT NULL, phone TEXT, email TEXT, pinned_alert TEXT, metadata_json TEXT NOT NULL DEFAULT '{}', sync_state TEXT NOT NULL DEFAULT 'synced', updated_at TEXT NOT NULL);
+             CREATE TABLE payments_cache (id TEXT PRIMARY KEY, service_record_id TEXT NOT NULL, client_id TEXT NOT NULL, amount_centavos INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'confirmed', provisional_receipt_no TEXT, official_receipt_no TEXT, paid_at TEXT NOT NULL, sync_state TEXT NOT NULL DEFAULT 'synced', updated_at TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'PHP', payer_type TEXT NOT NULL DEFAULT 'client', payer_name TEXT, provider_reference TEXT);
+             INSERT INTO schema_migrations VALUES (1, '001_initial_front_desk_schema', '2026-12-01T00:00:00Z');
+             INSERT INTO schema_migrations VALUES (2, '002_sync_reconciliation_columns', '2026-12-15T00:00:00Z');
+             INSERT INTO clients_cache (id, full_name, sync_state, updated_at) VALUES ('c-v2', 'Existing Client', 'synced', '2026-12-20T00:00:00Z');
+             INSERT INTO payments_cache (id, service_record_id, client_id, amount_centavos, method, status, paid_at, sync_state, updated_at) VALUES ('p-v2', 'sr-1', 'c-v2', 50000, 'cash', 'confirmed', '2026-12-20T00:00:00Z', 'synced', '2026-12-20T00:00:00Z');",
+        )
+        .expect("seed v2 schema");
+
+        run_migrations(&mut conn).expect("upgrade to v3");
+
+        let client_name: String = conn
+            .query_row("SELECT full_name FROM clients_cache WHERE id = 'c-v2'", [], |r| r.get(0))
+            .expect("v2 client preserved");
+        assert_eq!(client_name, "Existing Client");
+
+        let sale_id_col: Option<String> = conn
+            .query_row("SELECT counter_sale_id FROM payments_cache WHERE id = 'p-v2'", [], |r| r.get(0))
+            .expect("counter_sale_id column exists");
+        assert!(sale_id_col.is_none());
+
+        for table in [
+            "products_cache",
+            "inventory_movements_cache",
+            "counter_sales_cache",
+            "counter_sale_items_cache",
+            "counter_sale_payments_cache",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .expect("check retail table exists");
+            assert!(exists, "Expected table {table} to exist after v3 migration");
+        }
+    }
+
+    #[test]
+    fn bootstrap_ingests_products_counter_sales_and_deletes_removed_products() {
+        let mut conn = setup_db();
+
+        let initial = BootstrapPayload {
+            server_time: "2026-12-27T10:00:00Z".to_string(),
+            is_delta: false,
+            organization: Some(json!({
+                "id": "org-retail",
+                "name": "Glow Retail",
+                "enabled_modules": ["retail_inventory", "counter_checkout"],
+                "updated_at": "2026-12-27T10:00:00Z"
+            })),
+            providers: vec![],
+            services: vec![],
+            clients: vec![],
+            appointments: vec![],
+            service_records: vec![],
+            payments: vec![json!({
+                "id": "pay-linked",
+                "service_record_id": "sr-1",
+                "counter_sale_id": "sale-1",
+                "client_id": "c-1",
+                "amount_centavos": 50000,
+                "method": "cash",
+                "status": "confirmed",
+                "paid_at": "2026-12-27T09:50:00Z",
+                "updated_at": "2026-12-27T09:50:00Z"
+            })],
+            products: vec![
+                json!({
+                    "id": "prod-1",
+                    "name": "Active Shampoo",
+                    "sku": "SH-01",
+                    "barcode": "480000000001",
+                    "category": "Hair Care",
+                    "unit": "bottle",
+                    "cost_price_centavos": 12000,
+                    "selling_price_centavos": 25000,
+                    "track_inventory": true,
+                    "stock_on_hand": 10,
+                    "low_stock_threshold": 3,
+                    "is_active": true,
+                    "updated_at": "2026-12-27T09:55:00Z"
+                }),
+                json!({
+                    "id": "prod-old",
+                    "name": "Old Balm",
+                    "selling_price_centavos": 10000,
+                    "track_inventory": true,
+                    "stock_on_hand": 2,
+                    "low_stock_threshold": 1,
+                    "is_active": true,
+                    "updated_at": "2026-12-27T09:55:00Z"
+                }),
+            ],
+            counter_sales: vec![json!({
+                "id": "sale-1",
+                "client_id": "c-1",
+                "slip_number": "SLIP-20261227-0001",
+                "status": "completed",
+                "retail_gross_centavos": 25000,
+                "retail_net_centavos": 25000,
+                "service_settlement_centavos": 50000,
+                "grand_total_centavos": 75000,
+                "total_paid_centavos": 75000,
+                "completed_at": "2026-12-27T09:50:00Z",
+                "updated_at": "2026-12-27T09:50:00Z",
+                "items": [{
+                    "id": "si-1",
+                    "item_type": "product",
+                    "product_id": "prod-1",
+                    "description": "Active Shampoo",
+                    "quantity": 1,
+                    "unit_price_centavos": 25000,
+                    "unit_cost_centavos": 12000,
+                    "line_total_centavos": 25000
+                }],
+                "payments": [{
+                    "id": "sp-1",
+                    "method": "cash",
+                    "amount_centavos": 75000,
+                    "tendered_centavos": 100000,
+                    "change_centavos": 25000
+                }]
+            })],
+            deleted_ids: Default::default(),
+        };
+
+        apply_bootstrap_payload(&mut conn, initial).expect("apply initial bootstrap");
+
+        let linked_sale_id: Option<String> = conn
+            .query_row(
+                "SELECT counter_sale_id FROM payments_cache WHERE id = 'pay-linked'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read linked counter_sale_id");
+        assert_eq!(linked_sale_id.as_deref(), Some("sale-1"));
+
+        let item_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM counter_sale_items_cache WHERE counter_sale_id = 'sale-1'", [], |r| r.get(0))
+            .expect("count sale items");
+        assert_eq!(item_count, 1);
+
+        // Delta removes prod-old
+        let delta = BootstrapPayload {
+            server_time: "2026-12-27T10:05:00Z".to_string(),
+            is_delta: true,
+            organization: None,
+            providers: vec![],
+            services: vec![],
+            clients: vec![],
+            appointments: vec![],
+            service_records: vec![],
+            payments: vec![],
+            products: vec![],
+            counter_sales: vec![],
+            deleted_ids: crate::db::models::DeletedIdsPayload {
+                products: vec!["prod-old".to_string()],
+                ..Default::default()
+            },
+        };
+
+        apply_bootstrap_payload(&mut conn, delta).expect("apply delta bootstrap");
+
+        let prod_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM products_cache", [], |r| r.get(0))
+            .expect("count remaining products");
+        assert_eq!(prod_count, 1);
+    }
+
+    #[test]
+    fn record_local_inventory_movement_validates_and_reconciles_retail_sync() {
+        use crate::db::models::RecordInventoryMovementInput;
+        use crate::db::mutations::record_local_inventory_movement;
+        use crate::db::queries::get_product_detail;
+
+        let mut conn = setup_db();
+        conn.execute(
+            "INSERT INTO products_cache (id, organization_id, name, sku, barcode, unit, cost_price_centavos, selling_price_centavos, track_inventory, stock_on_hand, low_stock_threshold, is_active, updated_at)
+             VALUES
+             ('prod-track', 'org-1', 'Serum', 'SR-1', '123456', 'bottle', 10000, 25000, 1, 5, 2, 1, '2026-12-27T00:00:00Z'),
+             ('prod-untrack', 'org-1', 'Gift Bag', 'GB-1', NULL, 'pcs', 0, 5000, 0, 0, 0, 1, '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("seed products");
+
+        // Reject 0 delta
+        assert!(record_local_inventory_movement(
+            &mut conn,
+            RecordInventoryMovementInput {
+                product_id: "prod-track".to_string(),
+                movement_type: "stock_in".to_string(),
+                quantity_delta: 0,
+                unit_cost_centavos: None,
+                notes: None,
+                occurred_at: None,
+                actor_name: None,
+                user_id: None,
+            }
+        )
+        .is_err());
+
+        // Reject untracked product
+        assert!(record_local_inventory_movement(
+            &mut conn,
+            RecordInventoryMovementInput {
+                product_id: "prod-untrack".to_string(),
+                movement_type: "stock_in".to_string(),
+                quantity_delta: 3,
+                unit_cost_centavos: None,
+                notes: None,
+                occurred_at: None,
+                actor_name: None,
+                user_id: None,
+            }
+        )
+        .is_err());
+
+        // Reject negative manual adjustment
+        assert!(record_local_inventory_movement(
+            &mut conn,
+            RecordInventoryMovementInput {
+                product_id: "prod-track".to_string(),
+                movement_type: "damage_shrinkage".to_string(),
+                quantity_delta: -6,
+                unit_cost_centavos: None,
+                notes: Some("Broken bottles".to_string()),
+                occurred_at: None,
+                actor_name: None,
+                user_id: None,
+            }
+        )
+        .is_err());
+
+        // Valid stock_in (+3 -> balance 8)
+        let mov = record_local_inventory_movement(
+            &mut conn,
+            RecordInventoryMovementInput {
+                product_id: "prod-track".to_string(),
+                movement_type: "stock_in".to_string(),
+                quantity_delta: 3,
+                unit_cost_centavos: Some(11000),
+                notes: Some("Supplier DR #12".to_string()),
+                occurred_at: None,
+                actor_name: Some("Staff".to_string()),
+                user_id: Some("u-1".to_string()),
+            },
+        )
+        .expect("record stock_in");
+
+        assert_eq!(mov.balance_after, 8);
+        assert_eq!(mov.sync_status, "pending");
+
+        let detail = get_product_detail(&conn, "prod-track").expect("get detail");
+        assert_eq!(detail.product.stock_on_hand, 8);
+        assert_eq!(detail.movements.len(), 1);
+
+        // Reconcile movement with authoritative server balance
+        apply_sync_results(
+            &mut conn,
+            vec![SyncOperationResult {
+                idempotency_key: mov.idempotency_key.clone(),
+                entity_type: "inventory_movement".to_string(),
+                local_id: mov.id.clone(),
+                server_id: Some("srv-mov-1".to_string()),
+                status: "applied".to_string(),
+                replayed: false,
+                record: Some(json!({
+                    "movement": {
+                        "id": "srv-mov-1",
+                        "product_id": "prod-track",
+                        "idempotency_key": mov.idempotency_key,
+                        "type": "stock_in",
+                        "quantity_delta": 3,
+                        "balance_after": 10,
+                        "occurred_at": "2026-12-27T11:00:00Z"
+                    },
+                    "product": {
+                        "id": "prod-track",
+                        "name": "Serum",
+                        "sku": "SR-1",
+                        "barcode": "123456",
+                        "unit": "bottle",
+                        "cost_price_centavos": 11000,
+                        "selling_price_centavos": 25000,
+                        "track_inventory": true,
+                        "stock_on_hand": 10,
+                        "low_stock_threshold": 2,
+                        "is_active": true,
+                        "updated_at": "2026-12-27T11:00:00Z"
+                    }
+                })),
+                error_code: None,
+                message: None,
+            }],
+            Some("2026-12-27T11:00:00Z".to_string()),
+        )
+        .expect("reconcile movement");
+
+        let reconciled = get_product_detail(&conn, "prod-track").expect("reconciled detail");
+        assert_eq!(reconciled.product.stock_on_hand, 10);
+        assert_eq!(reconciled.movements[0].sync_status, "synced");
+        assert_eq!(reconciled.movements[0].server_id.as_deref(), Some("srv-mov-1"));
+
+        // Reconcile counter_sale.create with linked_payments + negative stock_warning
+        apply_sync_results(
+            &mut conn,
+            vec![SyncOperationResult {
+                idempotency_key: "sale-key-1".to_string(),
+                entity_type: "counter_sale".to_string(),
+                local_id: "local-sale-1".to_string(),
+                server_id: Some("srv-sale-1".to_string()),
+                status: "applied".to_string(),
+                replayed: false,
+                record: Some(json!({
+                    "counter_sale": {
+                        "id": "srv-sale-1",
+                        "slip_number": "SLIP-20261227-0002",
+                        "status": "completed",
+                        "retail_gross_centavos": 25000,
+                        "retail_net_centavos": 25000,
+                        "service_settlement_centavos": 50000,
+                        "grand_total_centavos": 75000,
+                        "total_paid_centavos": 75000,
+                        "completed_at": "2026-12-27T11:05:00Z",
+                        "items": [],
+                        "payments": []
+                    },
+                    "linked_payments": [{
+                        "id": "srv-pay-99",
+                        "service_record_id": "sr-99",
+                        "counter_sale_id": "srv-sale-1",
+                        "client_id": "c-99",
+                        "amount_centavos": 50000,
+                        "method": "cash",
+                        "status": "confirmed",
+                        "paid_at": "2026-12-27T11:05:00Z"
+                    }],
+                    "stock_warnings": [{
+                        "product_id": "prod-track",
+                        "product_name": "Serum",
+                        "sku": "SR-1",
+                        "stock_on_hand": -1
+                    }]
+                })),
+                error_code: None,
+                message: None,
+            }],
+            None,
+        )
+        .expect("reconcile counter_sale with warning");
+
+        let stock_after_warn: i64 = conn
+            .query_row("SELECT stock_on_hand FROM products_cache WHERE id = 'prod-track'", [], |r| r.get(0))
+            .expect("stock updated from warning");
+        assert_eq!(stock_after_warn, -1);
+
+        let linked_pay_sale: Option<String> = conn
+            .query_row("SELECT counter_sale_id FROM payments_cache WHERE id = 'srv-pay-99'", [], |r| r.get(0))
+            .expect("linked payment upserted");
+        assert_eq!(linked_pay_sale.as_deref(), Some("srv-sale-1"));
+
+        // module_disabled rejection isolates failed movement without halting others
+        let blocked_mov = record_local_inventory_movement(
+            &mut conn,
+            RecordInventoryMovementInput {
+                product_id: "prod-track".to_string(),
+                movement_type: "stock_in".to_string(),
+                quantity_delta: 2,
+                unit_cost_centavos: None,
+                notes: None,
+                occurred_at: None,
+                actor_name: None,
+                user_id: None,
+            },
+        )
+        .expect("record blocked movement");
+
+        apply_sync_results(
+            &mut conn,
+            vec![SyncOperationResult {
+                idempotency_key: blocked_mov.idempotency_key.clone(),
+                entity_type: "inventory_movement".to_string(),
+                local_id: blocked_mov.id.clone(),
+                server_id: None,
+                status: "rejected".to_string(),
+                replayed: false,
+                record: None,
+                error_code: Some("module_disabled".to_string()),
+                message: Some("Retail Inventory module is not enabled.".to_string()),
+            }],
+            None,
+        )
+        .expect("isolate module_disabled rejection");
+
+        let failed_items = list_outbox_items(&conn, Some("failed")).expect("failed outbox");
+        assert_eq!(failed_items.len(), 1);
+        assert_eq!(failed_items[0].error_code.as_deref(), Some("module_disabled"));
     }
 }

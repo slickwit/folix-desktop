@@ -5,8 +5,9 @@ use uuid::Uuid;
 
 use super::models::{
     AppointmentRecord, ClientRecord, CreateAppointmentInput, CreateClientInput,
-    CreatePaymentInput, CreateServiceRecordInput, PaymentRow, ServiceRecordRow,
-    UpdateAppointmentStatusInput, UpdateClientInput,
+    CreatePaymentInput, CreateServiceRecordInput, InventoryMovementRecord, PaymentRow,
+    RecordInventoryMovementInput, ServiceRecordRow, UpdateAppointmentStatusInput,
+    UpdateClientInput,
 };
 
 const VALID_APPOINTMENT_STATUSES: &[&str] = &[
@@ -719,6 +720,7 @@ pub fn create_payment_local(
     Ok(PaymentRow {
         id,
         service_record_id,
+        counter_sale_id: None,
         client_id,
         client_name,
         service_name: sr_info.as_ref().map(|s| s.service_name.clone()),
@@ -742,5 +744,162 @@ pub fn create_payment_local(
         osca_pwd_id: sr_info.as_ref().and_then(|s| s.osca_pwd_id.clone()),
         is_vat_exempt_applied: sr_info.as_ref().map(|s| s.is_vat_exempt_applied),
         remaining_balance_centavos: sr_info.as_ref().map(|s| s.remaining_balance_centavos),
+    })
+}
+
+const VALID_MANUAL_MOVEMENT_TYPES: &[&str] = &[
+    "stock_in",
+    "adjustment",
+    "damage_shrinkage",
+    "return_in",
+];
+
+pub fn record_local_inventory_movement(
+    conn: &mut Connection,
+    input: RecordInventoryMovementInput,
+) -> Result<InventoryMovementRecord, String> {
+    let product_id = input.product_id.trim().to_string();
+    if product_id.is_empty() {
+        return Err("Product ID is required.".to_string());
+    }
+
+    let movement_type = input.movement_type.trim().to_string();
+    if !VALID_MANUAL_MOVEMENT_TYPES.contains(&movement_type.as_str()) {
+        return Err(format!("Invalid inventory movement type: {movement_type}"));
+    }
+
+    if input.quantity_delta == 0 {
+        return Err("Quantity change cannot be zero.".to_string());
+    }
+
+    if movement_type == "stock_in" || movement_type == "return_in" {
+        if input.quantity_delta < 0 {
+            return Err(format!("{movement_type} quantity must be positive."));
+        }
+    } else if movement_type == "damage_shrinkage" && input.quantity_delta > 0 {
+        return Err("Damage / shrinkage quantity must be negative.".to_string());
+    }
+
+    let notes = clean_opt(input.notes.as_deref());
+    if (movement_type == "adjustment" || movement_type == "damage_shrinkage") && notes.is_none() {
+        return Err("Reason / notes are required for adjustments and damage write-offs.".to_string());
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let occurred_at = clean_opt(input.occurred_at.as_deref()).unwrap_or_else(|| now.clone());
+    let movement_id = Uuid::new_v4().to_string();
+    let idempotency_key = format!("inv-{movement_id}");
+    let actor_name = clean_opt(input.actor_name.as_deref());
+    let user_id = clean_opt(input.user_id.as_deref());
+
+    let tx = conn.transaction().map_err(|err| {
+        format!("Failed starting record_local_inventory_movement transaction: {err}")
+    })?;
+
+    let product_row: Option<(String, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT organization_id, track_inventory, stock_on_hand, is_active
+             FROM products_cache
+             WHERE id = ?1",
+            params![product_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|err| format!("Failed checking product for stock movement: {err}"))?;
+
+    let (organization_id, track_inventory_raw, current_stock, is_active_raw) =
+        product_row.ok_or_else(|| "Product not found in local catalog.".to_string())?;
+
+    if is_active_raw == 0 {
+        return Err("Cannot record stock movements for an inactive product.".to_string());
+    }
+    if track_inventory_raw == 0 {
+        return Err("Inventory tracking is disabled for this product.".to_string());
+    }
+
+    let balance_after = current_stock + input.quantity_delta;
+    if (movement_type == "adjustment" || movement_type == "damage_shrinkage") && balance_after < 0 {
+        return Err(format!(
+            "Cannot reduce stock below 0. Only {current_stock} on hand."
+        ));
+    }
+
+    tx.execute(
+        "UPDATE products_cache SET stock_on_hand = ?1, updated_at = ?2 WHERE id = ?3",
+        params![balance_after, now, product_id],
+    )
+    .map_err(|err| format!("Failed updating products_cache stock_on_hand: {err}"))?;
+
+    let unit_cost_centavos = input.unit_cost_centavos.filter(|v| *v >= 0);
+
+    tx.execute(
+        "INSERT INTO inventory_movements_cache (
+            id, server_id, organization_id, product_id, user_id, actor_name,
+            idempotency_key, type, quantity_delta, balance_after,
+            unit_cost_centavos, reference_type, reference_id, notes,
+            occurred_at, sync_status
+         ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'desktop_manual', NULL, ?11, ?12, 'pending')",
+        params![
+            movement_id,
+            organization_id,
+            product_id,
+            user_id,
+            actor_name,
+            idempotency_key,
+            movement_type,
+            input.quantity_delta,
+            balance_after,
+            unit_cost_centavos,
+            notes,
+            occurred_at
+        ],
+    )
+    .map_err(|err| format!("Failed inserting inventory_movements_cache row: {err}"))?;
+
+    let payload = json!({
+        "product_id": product_id,
+        "type": movement_type,
+        "quantity_delta": input.quantity_delta,
+        "unit_cost_centavos": unit_cost_centavos,
+        "reference_type": "desktop_manual",
+        "notes": notes,
+        "occurred_at": occurred_at,
+    });
+
+    let outbox_id = Uuid::new_v4().to_string();
+    let payload_json =
+        serde_json::to_string(&payload).map_err(|err| format!("Serialize outbox payload: {err}"))?;
+
+    tx.execute(
+        "INSERT INTO sync_outbox (
+            id, idempotency_key, entity_type, entity_id, action,
+            payload_json, status, retry_count, error_code, last_error,
+            conflict_payload_json, created_at, updated_at
+         ) VALUES (?1, ?2, 'inventory_movement', ?3, 'create', ?4, 'pending', 0, NULL, NULL, NULL, ?5, ?5)",
+        params![outbox_id, idempotency_key, movement_id, payload_json, now],
+    )
+    .map_err(|err| format!("Failed inserting inventory movement outbox row: {err}"))?;
+
+    tx.commit().map_err(|err| {
+        format!("Failed committing record_local_inventory_movement transaction: {err}")
+    })?;
+
+    Ok(InventoryMovementRecord {
+        id: movement_id,
+        server_id: None,
+        organization_id,
+        product_id,
+        user_id,
+        actor_name,
+        idempotency_key,
+        movement_type,
+        quantity_delta: input.quantity_delta,
+        balance_after,
+        unit_cost_centavos,
+        reference_type: Some("desktop_manual".to_string()),
+        reference_id: None,
+        notes,
+        occurred_at,
+        sync_status: "pending".to_string(),
     })
 }

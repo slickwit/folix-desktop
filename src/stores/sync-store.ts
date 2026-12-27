@@ -12,6 +12,7 @@ import type {
     AppBootstrapState,
     AuthSessionInput,
     CachedUserProfile,
+    StockWarning,
 } from '@/types/folix';
 
 function parseUserProfile(json: string | null): CachedUserProfile | null {
@@ -43,6 +44,7 @@ type SyncStoreState = {
     conflictCount: number;
     lastSyncError: string | null;
     syncStatusMessage: string | null;
+    lastStockWarnings: StockWarning[];
 
     setOnline: (online: boolean) => void;
     setSyncing: (syncing: boolean) => void;
@@ -50,6 +52,8 @@ type SyncStoreState = {
     setAuthExpired: (expired: boolean) => void;
     setLastSyncError: (error: string | null) => void;
     setSyncStatusMessage: (message: string | null) => void;
+    setLastStockWarnings: (warnings: StockWarning[]) => void;
+    clearStockWarnings: () => void;
     hydrateFromBootstrap: (state: AppBootstrapState) => void;
     refreshBootstrap: () => Promise<void>;
     saveSession: (input: AuthSessionInput) => Promise<void>;
@@ -77,6 +81,7 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     conflictCount: 0,
     lastSyncError: null,
     syncStatusMessage: null,
+    lastStockWarnings: [],
 
     setOnline: (online) => set({ isOnline: online }),
     setSyncing: (syncing) => set({ isSyncing: syncing }),
@@ -84,6 +89,8 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     setAuthExpired: (expired) => set({ authExpired: expired }),
     setLastSyncError: (error) => set({ lastSyncError: error }),
     setSyncStatusMessage: (message) => set({ syncStatusMessage: message }),
+    setLastStockWarnings: (warnings) => set({ lastStockWarnings: warnings }),
+    clearStockWarnings: () => set({ lastStockWarnings: [] }),
 
     hydrateFromBootstrap: (state) =>
         set({
@@ -140,6 +147,7 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
             authExpired: false,
             lastSyncError: null,
             syncStatusMessage: null,
+            lastStockWarnings: [],
         });
     },
 

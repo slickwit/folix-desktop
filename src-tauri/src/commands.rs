@@ -4,8 +4,10 @@ use crate::db::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput,
     BootstrapPayload, ClientDetail, ClientRecord, CreateAppointmentInput, CreateClientInput,
     CreatePaymentInput, CreateServiceRecordInput, DailyCloseoutSummary, EnqueueOutboxInput,
-    OutboxItem, PaymentRow, RestoreBackupResult, ServiceRecordRow, SupportDiagnostics,
-    SyncOperationResult, UpdateAppointmentStatusInput, UpdateClientInput, WorkspaceSnapshot,
+    InventoryMovementRecord, InventorySummary, OutboxItem, PaymentRow, ProductDetail,
+    ProductFilterInput, ProductRecord, RecordInventoryMovementInput, RestoreBackupResult,
+    ServiceRecordRow, SupportDiagnostics, SyncOperationResult, UpdateAppointmentStatusInput,
+    UpdateClientInput, WorkspaceSnapshot,
 };
 use crate::db::{mutations, queries, reconcile, DbState};
 
@@ -198,6 +200,27 @@ pub fn list_payments(
     })
 }
 
+#[tauri::command]
+pub fn list_products(
+    state: State<'_, DbState>,
+    filter: Option<ProductFilterInput>,
+) -> Result<Vec<ProductRecord>, String> {
+    with_db(&state, |conn| queries::list_products(conn, filter))
+}
+
+#[tauri::command]
+pub fn get_inventory_summary(state: State<'_, DbState>) -> Result<InventorySummary, String> {
+    with_db(&state, queries::get_inventory_summary)
+}
+
+#[tauri::command]
+pub fn get_product_detail(
+    state: State<'_, DbState>,
+    product_id: String,
+) -> Result<ProductDetail, String> {
+    with_db(&state, |conn| queries::get_product_detail(conn, &product_id))
+}
+
 // ---------------------------------------------------------------------------
 // Atomic Local-First Mutations
 // ---------------------------------------------------------------------------
@@ -254,6 +277,16 @@ pub fn create_payment_local(
     input: CreatePaymentInput,
 ) -> Result<PaymentRow, String> {
     with_db_mut(&state, |conn| mutations::create_payment_local(conn, input))
+}
+
+#[tauri::command]
+pub fn record_local_inventory_movement(
+    state: State<'_, DbState>,
+    input: RecordInventoryMovementInput,
+) -> Result<InventoryMovementRecord, String> {
+    with_db_mut(&state, |conn| {
+        mutations::record_local_inventory_movement(conn, input)
+    })
 }
 
 // ---------------------------------------------------------------------------

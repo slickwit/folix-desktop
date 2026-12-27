@@ -188,6 +188,7 @@ export type ServiceRecordRow = {
 export type PaymentRow = {
     id: string;
     serviceRecordId: string;
+    counterSaleId?: string | null;
     clientId: string;
     clientName: string;
     serviceName: string | null;
@@ -218,6 +219,88 @@ export type ClientDetail = {
     serviceRecords: ServiceRecordRow[];
     payments: PaymentRow[];
     balanceDueCentavos: number;
+};
+
+export type InventoryMovementType =
+    | 'stock_in'
+    | 'adjustment'
+    | 'damage_shrinkage'
+    | 'return_in'
+    | 'sale'
+    | 'void_restock';
+
+export type ProductRecord = {
+    id: string;
+    organizationId: string;
+    name: string;
+    sku: string | null;
+    barcode: string | null;
+    category: string | null;
+    unit: string;
+    costPriceCentavos: number | null;
+    sellingPriceCentavos: number;
+    trackInventory: boolean;
+    stockOnHand: number;
+    lowStockThreshold: number;
+    isActive: boolean;
+    notes: string | null;
+    updatedAt: string;
+};
+
+export type InventoryMovementRecord = {
+    id: string;
+    serverId: string | null;
+    organizationId: string;
+    productId: string;
+    userId: string | null;
+    actorName: string | null;
+    idempotencyKey: string;
+    movementType: InventoryMovementType | string;
+    quantityDelta: number;
+    balanceAfter: number;
+    unitCostCentavos: number | null;
+    referenceType: string | null;
+    referenceId: string | null;
+    notes: string | null;
+    occurredAt: string;
+    syncStatus: 'synced' | 'pending' | 'failed' | 'conflict' | string;
+};
+
+export type ProductDetail = {
+    product: ProductRecord;
+    movements: InventoryMovementRecord[];
+};
+
+export type InventorySummary = {
+    activeProductsCount: number;
+    lowStockCount: number;
+    outOfStockCount: number;
+    pendingMovementsCount: number;
+    categories: string[];
+};
+
+export type ProductFilterInput = {
+    search?: string | null;
+    category?: string | null;
+    status?: 'all' | 'low_stock' | 'out_of_stock' | 'untracked' | string | null;
+};
+
+export type RecordInventoryMovementInput = {
+    productId: string;
+    movementType: 'stock_in' | 'adjustment' | 'damage_shrinkage' | 'return_in';
+    quantityDelta: number;
+    unitCostCentavos?: number | null;
+    notes?: string | null;
+    occurredAt?: string | null;
+    actorName?: string | null;
+    userId?: string | null;
+};
+
+export type StockWarning = {
+    productId: string;
+    productName: string;
+    sku: string | null;
+    stockOnHand: number;
 };
 
 // ---------------------------------------------------------------------------
@@ -315,6 +398,7 @@ export type ApiOrganization = {
     is_vat_registered?: boolean;
     terminology?: TerminologyMap;
     enabled_modules?: string[];
+    entitled_modules?: string[];
     payment_methods?: Record<string, string>;
     updated_at?: string | null;
 };
@@ -337,6 +421,8 @@ export type BootstrapPayload = {
     appointments: Record<string, unknown>[];
     service_records: Record<string, unknown>[];
     payments: Record<string, unknown>[];
+    products?: Record<string, unknown>[];
+    counter_sales?: Record<string, unknown>[];
     deleted_ids: {
         providers: string[];
         services: string[];
@@ -344,6 +430,8 @@ export type BootstrapPayload = {
         appointments: string[];
         service_records: string[];
         payments: string[];
+        products?: string[];
+        counter_sales?: string[];
     };
 };
 

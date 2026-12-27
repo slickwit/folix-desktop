@@ -128,6 +128,8 @@ export function SyncQueuePage() {
         isOnline,
         isSyncing,
         lastSyncError,
+        lastStockWarnings,
+        clearStockWarnings,
         hydrateFromBootstrap,
         updateApiBaseUrl,
     } = useSyncStore();
@@ -310,6 +312,43 @@ export function SyncQueuePage() {
                 >
                     <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                     <span>{lastSyncError}</span>
+                </div>
+            )}
+
+            {lastStockWarnings.length > 0 && (
+                <div
+                    role="status"
+                    className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-600/25 bg-status-warning px-4 py-3 text-xs text-status-warning-foreground dark:border-amber-400/30"
+                >
+                    <div className="space-y-1">
+                        <p className="flex items-center gap-2 font-semibold">
+                            <AlertTriangle className="size-4 shrink-0" />
+                            Offline sale pushed stock below zero
+                        </p>
+                        <ul className="list-disc space-y-0.5 pl-6">
+                            {lastStockWarnings.map((w) => (
+                                <li key={`${w.productId}-${w.stockOnHand}`}>
+                                    <span className="font-medium">
+                                        {w.productName}
+                                    </span>
+                                    {w.sku ? ` (${w.sku})` : ''} — server stock
+                                    is now{' '}
+                                    <span className="font-mono font-semibold">
+                                        {w.stockOnHand}
+                                    </span>
+                                    . Reconcile in Inventory.
+                                </li>
+                            ))}
+                        </ul>
+                    </div>
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={clearStockWarnings}
+                    >
+                        Dismiss
+                    </Button>
                 </div>
             )}
 
@@ -584,16 +623,35 @@ export function SyncQueuePage() {
                                         </div>
 
                                         {item.lastError && (
-                                            <p
+                                            <div
                                                 className={cn(
-                                                    'mt-2 rounded-md border px-2.5 py-1.5 text-xs',
+                                                    'mt-2 space-y-1 rounded-md border px-2.5 py-1.5 text-xs',
                                                     isConflict
                                                         ? 'border-red-600/20 bg-status-danger text-status-danger-foreground dark:border-red-400/25'
                                                         : 'border-amber-600/25 bg-status-warning text-status-warning-foreground dark:border-amber-400/30',
                                                 )}
                                             >
-                                                {item.lastError}
-                                            </p>
+                                                <p>{item.lastError}</p>
+                                                {item.errorCode ===
+                                                    'module_disabled' && (
+                                                    <p className="text-[11px] opacity-85">
+                                                        Enable this module in
+                                                        Web Back-Office →
+                                                        Settings → Modules &amp;
+                                                        Add-Ons, then click
+                                                        Retry.
+                                                    </p>
+                                                )}
+                                                {item.errorCode ===
+                                                    'forbidden' && (
+                                                    <p className="text-[11px] opacity-85">
+                                                        Your role does not have
+                                                        permission for this
+                                                        action. Ask a workspace
+                                                        owner to review access.
+                                                    </p>
+                                                )}
+                                            </div>
                                         )}
 
                                         {isConflict && conflictInfo ? (

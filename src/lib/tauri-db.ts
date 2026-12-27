@@ -17,8 +17,14 @@ import type {
     DailyCloseoutSummary,
     DeviceSettings,
     EnqueueOutboxInput,
+    InventoryMovementRecord,
+    InventorySummary,
     OutboxItem,
     PaymentRow,
+    ProductDetail,
+    ProductFilterInput,
+    ProductRecord,
+    RecordInventoryMovementInput,
     RestoreBackupResult,
     ServiceRecordRow,
     SupportDiagnostics,
@@ -422,6 +428,51 @@ export async function listPayments(
     return [];
 }
 
+export async function listProducts(
+    filter?: ProductFilterInput,
+): Promise<ProductRecord[]> {
+    if (isTauriRuntime()) {
+        return invoke<ProductRecord[]>('list_products', {
+            filter: filter ?? null,
+        });
+    }
+    return [];
+}
+
+export async function getInventorySummary(): Promise<InventorySummary> {
+    if (isTauriRuntime()) {
+        return invoke<InventorySummary>('get_inventory_summary');
+    }
+    return {
+        activeProductsCount: 0,
+        lowStockCount: 0,
+        outOfStockCount: 0,
+        pendingMovementsCount: 0,
+        categories: [],
+    };
+}
+
+export async function getProductDetail(
+    productId: string,
+): Promise<ProductDetail> {
+    if (isTauriRuntime()) {
+        return invoke<ProductDetail>('get_product_detail', { productId });
+    }
+    throw new Error('Product detail requires the Tauri desktop runtime.');
+}
+
+export async function recordLocalInventoryMovement(
+    input: RecordInventoryMovementInput,
+): Promise<InventoryMovementRecord> {
+    if (isTauriRuntime()) {
+        return invoke<InventoryMovementRecord>(
+            'record_local_inventory_movement',
+            { input },
+        );
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
 export async function createClientLocal(
     input: CreateClientInput,
 ): Promise<ClientRecord> {
@@ -561,11 +612,11 @@ export async function getSupportDiagnostics(): Promise<SupportDiagnostics> {
     const meta = readBrowserMeta();
     const outbox = readBrowserOutbox();
     return {
-        appVersion: '0.4.0',
+        appVersion: '0.5.0',
         os: 'browser',
         arch: 'preview',
         deviceId: meta.deviceId,
-        schemaVersion: 2,
+        schemaVersion: 3,
         dbSizeBytes: 0,
         apiHost: meta.apiBaseUrl,
         lastSyncedAt: meta.lastSyncedAt,
