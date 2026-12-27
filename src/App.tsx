@@ -50,6 +50,11 @@ const InventoryPage = lazy(() =>
         default: m.InventoryPage,
     })),
 );
+const CounterCheckoutPage = lazy(() =>
+    import('@/pages/counter-checkout-page').then((m) => ({
+        default: m.CounterCheckoutPage,
+    })),
+);
 
 function RouteLoadingFallback() {
     return (
@@ -272,6 +277,14 @@ function AppRoutes() {
                         element={
                             <Suspense fallback={<RouteLoadingFallback />}>
                                 <InventoryPage />
+                            </Suspense>
+                        }
+                    />
+                    <Route
+                        path="checkout"
+                        element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                                <CounterCheckoutPage />
                             </Suspense>
                         }
                     />

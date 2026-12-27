@@ -52,8 +52,10 @@ export function DailyCloseoutDialog({
     const [dateIso, setDateIso] = useState(todayIsoLocal);
     const [printing, setPrinting] = useState(false);
 
-    const { organization, paymentMethods, currency } = useTerminology();
+    const { organization, paymentMethods, currency, enabledModules } =
+        useTerminology();
     const { userProfile } = useSyncStore();
+    const counterCheckoutActive = enabledModules.includes('counter_checkout');
 
     const settingsQuery = useQuery({
         queryKey: ['device-settings'],
@@ -71,10 +73,17 @@ export function DailyCloseoutDialog({
     const summary = closeoutQuery.data;
     const displayCurrency = summary?.currency || currency || 'PHP';
     const staffName = userProfile?.name ?? 'Front Desk';
+    const showRetailBreakdown = Boolean(
+        summary &&
+        (counterCheckoutActive ||
+            summary.completedSlipsCount > 0 ||
+            summary.voidedSlipsCount > 0),
+    );
     const hasUnsyncedWarning = Boolean(
         summary &&
         (summary.pendingPaymentCount > 0 ||
-            summary.provisionalPaymentCount > 0),
+            summary.provisionalPaymentCount > 0 ||
+            summary.pendingCounterSalesCount > 0),
     );
 
     async function handlePrintSummary() {
@@ -89,6 +98,7 @@ export function DailyCloseoutDialog({
                     organization,
                     staffName,
                     paymentMethods,
+                    showRetailBreakdown,
                     generatedAt: new Date(),
                 },
                 settings: deviceSettings,
@@ -191,8 +201,11 @@ export function DailyCloseoutDialog({
                                         {summary.provisionalPaymentCount === 1
                                             ? ''
                                             : 's'}
+                                        {summary.pendingCounterSalesCount > 0
+                                            ? ` · ${summary.pendingCounterSalesCount} pending slip${summary.pendingCounterSalesCount === 1 ? '' : 's'}`
+                                            : ''}
                                         . Sync when online to finalize official
-                                        AR numbers.
+                                        numbers.
                                     </p>
                                 </div>
                             </div>
@@ -241,6 +254,42 @@ export function DailyCloseoutDialog({
                                 </p>
                             </div>
                         </div>
+
+                        {showRetailBreakdown && (
+                            <div className="grid grid-cols-3 gap-3 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3">
+                                <div>
+                                    <p className="text-[10px] font-medium tracking-wider text-slate-600 uppercase">
+                                        Service Revenue
+                                    </p>
+                                    <p className="mt-0.5 font-mono text-sm font-bold text-slate-900 tabular-nums">
+                                        {formatPhpCentavos(
+                                            summary.serviceRevenueCentavos,
+                                            displayCurrency,
+                                        )}
+                                    </p>
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-medium tracking-wider text-slate-600 uppercase">
+                                        Retail Revenue
+                                    </p>
+                                    <p className="mt-0.5 font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                                        {formatPhpCentavos(
+                                            summary.retailRevenueCentavos,
+                                            displayCurrency,
+                                        )}
+                                    </p>
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-medium tracking-wider text-slate-600 uppercase">
+                                        Counter Slips
+                                    </p>
+                                    <p className="mt-0.5 font-mono text-sm font-bold text-slate-900 tabular-nums">
+                                        {summary.completedSlipsCount} ok ·{' '}
+                                        {summary.voidedSlipsCount} void
+                                    </p>
+                                </div>
+                            </div>
+                        )}
 
                         <div className="space-y-2">
                             <div className="flex items-center justify-between">

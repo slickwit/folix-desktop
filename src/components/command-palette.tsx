@@ -10,6 +10,7 @@ import {
     RefreshCw,
     Search,
     Settings2,
+    ShoppingBag,
     SunMoon,
     User,
 } from 'lucide-react';
@@ -73,6 +74,7 @@ export function CommandPalette({
     const { cycleTheme } = useTheme();
     const { labels, enabledModules } = useTerminology();
     const retailInventoryActive = enabledModules.includes('retail_inventory');
+    const counterCheckoutActive = enabledModules.includes('counter_checkout');
     const { isOnline } = useSyncStore();
 
     const [query, setQuery] = useState('');
@@ -188,6 +190,18 @@ export function CommandPalette({
                       },
                   ]
                 : []),
+            ...(counterCheckoutActive
+                ? [
+                      {
+                          id: 'act-checkout',
+                          group: 'Quick Actions',
+                          label: 'Open Counter Checkout',
+                          badge: 'Alt+7',
+                          icon: ShoppingBag,
+                          action: () => navigate('/checkout'),
+                      },
+                  ]
+                : []),
             {
                 id: 'act-device',
                 group: 'Quick Actions',
@@ -270,6 +284,7 @@ export function CommandPalette({
         appointments,
         products,
         retailInventoryActive,
+        counterCheckoutActive,
         labels,
         isOnline,
         navigate,

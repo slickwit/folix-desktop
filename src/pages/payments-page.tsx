@@ -8,7 +8,7 @@ import {
     Search,
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 
 import { DailyCloseoutDialog } from '@/components/billing/daily-closeout-dialog';
 import { PaymentReceiptDialog } from '@/components/billing/payment-receipt-dialog';
@@ -367,6 +367,21 @@ export function PaymentsPage() {
                                                         <Clock className="size-3" />
                                                         Pending sync
                                                     </Badge>
+                                                )}
+                                                {payment.counterSaleId && (
+                                                    <Link
+                                                        to={`/checkout?tab=slips&slipId=${encodeURIComponent(payment.counterSaleId)}`}
+                                                        className="inline-flex"
+                                                    >
+                                                        <Badge
+                                                            variant="tagAccent"
+                                                            className="font-mono hover:opacity-85"
+                                                        >
+                                                            Slip:{' '}
+                                                            {payment.counterSaleSlipNumber ??
+                                                                'VIEW'}
+                                                        </Badge>
+                                                    </Link>
                                                 )}
                                             </div>
                                             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">

@@ -16,6 +16,7 @@ type ShortcutsDialogProps = {
 export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
     const { labels, enabledModules } = useTerminology();
     const retailInventoryActive = enabledModules.includes('retail_inventory');
+    const counterCheckoutActive = enabledModules.includes('counter_checkout');
 
     const groups = [
         {
@@ -29,6 +30,9 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
                 { keys: 'Alt + 5', label: 'Sync Queue' },
                 ...(retailInventoryActive
                     ? [{ keys: 'Alt + 6', label: 'Inventory' }]
+                    : []),
+                ...(counterCheckoutActive
+                    ? [{ keys: 'Alt + 7', label: 'Counter Checkout' }]
                     : []),
             ],
         },

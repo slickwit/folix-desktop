@@ -17,6 +17,7 @@ import {
     RefreshCw,
     Search,
     Settings2,
+    ShoppingBag,
     Sun,
     Users,
     Wifi,
@@ -89,6 +90,7 @@ export function FrontDeskShell() {
     const { theme, cycleTheme } = useTheme();
     const { organization, labels, enabledModules } = useTerminology();
     const retailInventoryActive = enabledModules.includes('retail_inventory');
+    const counterCheckoutActive = enabledModules.includes('counter_checkout');
 
     const {
         isOnline,
@@ -165,6 +167,7 @@ export function FrontDeskShell() {
                     '4': '/payments',
                     '5': '/sync',
                     ...(retailInventoryActive ? { '6': '/inventory' } : {}),
+                    ...(counterCheckoutActive ? { '7': '/checkout' } : {}),
                 };
                 const targetRoute = routes[event.key];
                 if (targetRoute) {
@@ -201,7 +204,13 @@ export function FrontDeskShell() {
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [blockingSync, navigate, triggerBlockingSync, retailInventoryActive]);
+    }, [
+        blockingSync,
+        navigate,
+        triggerBlockingSync,
+        retailInventoryActive,
+        counterCheckoutActive,
+    ]);
 
     const navItems: NavItem[] = [
         {
@@ -237,16 +246,28 @@ export function FrontDeskShell() {
         },
     ];
 
-    const retailItems: NavItem[] = retailInventoryActive
-        ? [
-              {
-                  to: '/inventory',
-                  label: 'Inventory',
-                  title: 'Inventory & Stock Ledger',
-                  icon: Package,
-              },
-          ]
-        : [];
+    const retailItems: NavItem[] = [
+        ...(retailInventoryActive
+            ? [
+                  {
+                      to: '/inventory',
+                      label: 'Inventory',
+                      title: 'Inventory & Stock Ledger',
+                      icon: Package,
+                  },
+              ]
+            : []),
+        ...(counterCheckoutActive
+            ? [
+                  {
+                      to: '/checkout',
+                      label: 'Counter Checkout',
+                      title: 'Counter Checkout & Order Slips',
+                      icon: ShoppingBag,
+                  },
+              ]
+            : []),
+    ];
 
     const allNavItems = [...navItems, ...retailItems];
 
