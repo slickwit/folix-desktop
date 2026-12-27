@@ -414,9 +414,9 @@ export function DeviceSettingsPage() {
                                         <option value="">
                                             Select connected printer...
                                         </option>
-                                        {printers.map((p) => (
+                                        {printers.map((p, idx) => (
                                             <option
-                                                key={p.identifier}
+                                                key={`${p.name}-${p.identifier}-${idx}`}
                                                 value={p.name}
                                             >
                                                 {p.name} ({p.interface_type} ·{' '}
