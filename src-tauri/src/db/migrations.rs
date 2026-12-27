@@ -1,7 +1,7 @@
 use chrono::Utc;
 use rusqlite::{params, Connection};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (
@@ -160,6 +160,127 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
 
         ALTER TABLE sync_outbox ADD COLUMN error_code TEXT;
         ALTER TABLE sync_outbox ADD COLUMN conflict_payload_json TEXT;
+        ",
+    ),
+    (
+        3,
+        "003_retail_inventory_and_counter_checkout",
+        "
+        ALTER TABLE payments_cache ADD COLUMN counter_sale_id TEXT;
+        CREATE INDEX IF NOT EXISTS idx_payments_counter_sale
+            ON payments_cache (counter_sale_id);
+
+        CREATE TABLE IF NOT EXISTS products_cache (
+            id TEXT PRIMARY KEY,
+            organization_id TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            sku TEXT,
+            barcode TEXT,
+            category TEXT,
+            unit TEXT NOT NULL DEFAULT 'pcs',
+            cost_price_centavos INTEGER,
+            selling_price_centavos INTEGER NOT NULL DEFAULT 0,
+            track_inventory INTEGER NOT NULL DEFAULT 1,
+            stock_on_hand INTEGER NOT NULL DEFAULT 0,
+            low_stock_threshold INTEGER NOT NULL DEFAULT 5,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            notes TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_products_org_barcode
+            ON products_cache (organization_id, barcode);
+        CREATE INDEX IF NOT EXISTS idx_products_org_sku
+            ON products_cache (organization_id, sku);
+        CREATE INDEX IF NOT EXISTS idx_products_name
+            ON products_cache (name);
+
+        CREATE TABLE IF NOT EXISTS inventory_movements_cache (
+            id TEXT PRIMARY KEY,
+            server_id TEXT,
+            organization_id TEXT NOT NULL DEFAULT '',
+            product_id TEXT NOT NULL,
+            user_id TEXT,
+            actor_name TEXT,
+            idempotency_key TEXT UNIQUE NOT NULL,
+            type TEXT NOT NULL,
+            quantity_delta INTEGER NOT NULL,
+            balance_after INTEGER NOT NULL,
+            unit_cost_centavos INTEGER,
+            reference_type TEXT,
+            reference_id TEXT,
+            notes TEXT,
+            occurred_at TEXT NOT NULL,
+            sync_status TEXT NOT NULL DEFAULT 'synced'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_inventory_movements_product_occurred
+            ON inventory_movements_cache (product_id, occurred_at DESC);
+
+        CREATE TABLE IF NOT EXISTS counter_sales_cache (
+            id TEXT PRIMARY KEY,
+            server_id TEXT,
+            organization_id TEXT NOT NULL DEFAULT '',
+            client_id TEXT,
+            user_id TEXT,
+            idempotency_key TEXT UNIQUE,
+            slip_number TEXT,
+            provisional_slip_number TEXT,
+            status TEXT NOT NULL DEFAULT 'completed',
+            retail_gross_centavos INTEGER NOT NULL DEFAULT 0,
+            retail_vat_exempt_centavos INTEGER NOT NULL DEFAULT 0,
+            retail_discount_centavos INTEGER NOT NULL DEFAULT 0,
+            retail_net_centavos INTEGER NOT NULL DEFAULT 0,
+            service_settlement_centavos INTEGER NOT NULL DEFAULT 0,
+            grand_total_centavos INTEGER NOT NULL DEFAULT 0,
+            total_paid_centavos INTEGER NOT NULL DEFAULT 0,
+            change_centavos INTEGER NOT NULL DEFAULT 0,
+            discount_type TEXT NOT NULL DEFAULT 'none',
+            discount_value REAL,
+            osca_pwd_id TEXT,
+            tax_status_snapshot TEXT NOT NULL DEFAULT 'non_vat',
+            notes TEXT,
+            completed_at TEXT NOT NULL,
+            voided_at TEXT,
+            voided_by TEXT,
+            void_reason TEXT,
+            sync_status TEXT NOT NULL DEFAULT 'synced',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_counter_sales_completed
+            ON counter_sales_cache (completed_at DESC);
+
+        CREATE TABLE IF NOT EXISTS counter_sale_items_cache (
+            id TEXT PRIMARY KEY,
+            counter_sale_id TEXT NOT NULL,
+            item_type TEXT NOT NULL,
+            product_id TEXT,
+            service_record_id TEXT,
+            description TEXT NOT NULL,
+            sku_snapshot TEXT,
+            unit_snapshot TEXT,
+            quantity INTEGER NOT NULL DEFAULT 1,
+            unit_price_centavos INTEGER NOT NULL DEFAULT 0,
+            unit_cost_centavos INTEGER NOT NULL DEFAULT 0,
+            line_total_centavos INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_counter_sale_items_sale
+            ON counter_sale_items_cache (counter_sale_id);
+
+        CREATE TABLE IF NOT EXISTS counter_sale_payments_cache (
+            id TEXT PRIMARY KEY,
+            counter_sale_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            amount_centavos INTEGER NOT NULL DEFAULT 0,
+            tendered_centavos INTEGER,
+            change_centavos INTEGER NOT NULL DEFAULT 0,
+            reference_no TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_counter_sale_payments_sale
+            ON counter_sale_payments_cache (counter_sale_id);
         ",
     ),
 ];

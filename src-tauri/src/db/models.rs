@@ -237,6 +237,7 @@ pub struct ServiceRecordRow {
 pub struct PaymentRow {
     pub id: String,
     pub service_record_id: String,
+    pub counter_sale_id: Option<String>,
     pub client_id: String,
     pub client_name: String,
     pub service_name: Option<String>,
@@ -362,6 +363,85 @@ pub struct CreatePaymentInput {
     pub paid_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductRecord {
+    pub id: String,
+    pub organization_id: String,
+    pub name: String,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub category: Option<String>,
+    pub unit: String,
+    pub cost_price_centavos: Option<i64>,
+    pub selling_price_centavos: i64,
+    pub track_inventory: bool,
+    pub stock_on_hand: i64,
+    pub low_stock_threshold: i64,
+    pub is_active: bool,
+    pub notes: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryMovementRecord {
+    pub id: String,
+    pub server_id: Option<String>,
+    pub organization_id: String,
+    pub product_id: String,
+    pub user_id: Option<String>,
+    pub actor_name: Option<String>,
+    pub idempotency_key: String,
+    pub movement_type: String,
+    pub quantity_delta: i64,
+    pub balance_after: i64,
+    pub unit_cost_centavos: Option<i64>,
+    pub reference_type: Option<String>,
+    pub reference_id: Option<String>,
+    pub notes: Option<String>,
+    pub occurred_at: String,
+    pub sync_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductDetail {
+    pub product: ProductRecord,
+    pub movements: Vec<InventoryMovementRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventorySummary {
+    pub active_products_count: i64,
+    pub low_stock_count: i64,
+    pub out_of_stock_count: i64,
+    pub pending_movements_count: i64,
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductFilterInput {
+    pub search: Option<String>,
+    pub category: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordInventoryMovementInput {
+    pub product_id: String,
+    pub movement_type: String,
+    pub quantity_delta: i64,
+    pub unit_cost_centavos: Option<i64>,
+    pub notes: Option<String>,
+    pub occurred_at: Option<String>,
+    pub actor_name: Option<String>,
+    pub user_id: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Laravel Desktop Sync API v1 Wire Shapes (snake_case)
 // ---------------------------------------------------------------------------
@@ -380,6 +460,10 @@ pub struct DeletedIdsPayload {
     pub service_records: Vec<String>,
     #[serde(default)]
     pub payments: Vec<String>,
+    #[serde(default)]
+    pub products: Vec<String>,
+    #[serde(default)]
+    pub counter_sales: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +485,10 @@ pub struct BootstrapPayload {
     pub service_records: Vec<Value>,
     #[serde(default)]
     pub payments: Vec<Value>,
+    #[serde(default)]
+    pub products: Vec<Value>,
+    #[serde(default)]
+    pub counter_sales: Vec<Value>,
     #[serde(default)]
     pub deleted_ids: DeletedIdsPayload,
 }

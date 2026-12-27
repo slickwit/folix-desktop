@@ -7,9 +7,11 @@ use uuid::Uuid;
 use super::migrations;
 use super::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput, ClientDetail,
-    ClientRecord, DailyCloseoutSummary, DiscountBreakdown, EnqueueOutboxInput, OrganizationRecord,
-    OutboxItem, PaymentMethodBreakdown, PaymentRow, ProviderRecord, RestoreBackupResult,
-    ServiceCatalogRecord, ServiceRecordRow, SupportDiagnostics, WorkspaceSnapshot,
+    ClientRecord, DailyCloseoutSummary, DiscountBreakdown, EnqueueOutboxInput,
+    InventoryMovementRecord, InventorySummary, OrganizationRecord, OutboxItem,
+    PaymentMethodBreakdown, PaymentRow, ProductDetail, ProductFilterInput, ProductRecord,
+    ProviderRecord, RestoreBackupResult, ServiceCatalogRecord, ServiceRecordRow,
+    SupportDiagnostics, WorkspaceSnapshot,
 };
 use super::open_and_initialize_db;
 use super::token_store;
@@ -264,7 +266,12 @@ pub fn set_api_base_url(conn: &Connection, url: &str) -> Result<String, String> 
 
 fn clear_workspace_cache_tx(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
-        "DELETE FROM payments_cache;
+        "DELETE FROM counter_sale_payments_cache;
+         DELETE FROM counter_sale_items_cache;
+         DELETE FROM counter_sales_cache;
+         DELETE FROM inventory_movements_cache;
+         DELETE FROM products_cache;
+         DELETE FROM payments_cache;
          DELETE FROM service_records_cache;
          DELETE FROM appointments_cache;
          DELETE FROM clients_cache;
@@ -845,7 +852,7 @@ pub fn list_payments(
 
     let mut stmt = conn
         .prepare(
-            "SELECT pay.id, pay.service_record_id, pay.client_id, COALESCE(c.full_name, ''),
+            "SELECT pay.id, pay.service_record_id, pay.counter_sale_id, pay.client_id, COALESCE(c.full_name, ''),
                     sr.service_name, pay.amount_centavos, pay.currency, pay.method,
                     pay.status, pay.payer_type, pay.payer_name, pay.provider_reference,
                     pay.provisional_receipt_no, pay.official_receipt_no, pay.paid_at,
@@ -879,39 +886,216 @@ pub fn list_payments(
 
     let rows = stmt
         .query_map(params![cid, like], |row| {
-            let is_vat_raw: Option<i64> = row.get(23)?;
+            let is_vat_raw: Option<i64> = row.get(24)?;
             Ok(PaymentRow {
                 id: row.get(0)?,
                 service_record_id: row.get(1)?,
-                client_id: row.get(2)?,
-                client_name: row.get(3)?,
-                service_name: row.get(4)?,
-                amount_centavos: row.get(5)?,
-                currency: row.get(6)?,
-                method: row.get(7)?,
-                status: row.get(8)?,
-                payer_type: row.get(9)?,
-                payer_name: row.get(10)?,
-                provider_reference: row.get(11)?,
-                provisional_receipt_no: row.get(12)?,
-                official_receipt_no: row.get(13)?,
-                paid_at: row.get(14)?,
-                sync_state: row.get(15)?,
-                updated_at: row.get(16)?,
-                gross_fee_centavos: row.get(17)?,
-                vat_exempt_centavos: row.get(18)?,
-                discount_type: row.get(19)?,
-                discount_amount_centavos: row.get(20)?,
-                net_payable_centavos: row.get(21)?,
-                osca_pwd_id: row.get(22)?,
+                counter_sale_id: row.get(2)?,
+                client_id: row.get(3)?,
+                client_name: row.get(4)?,
+                service_name: row.get(5)?,
+                amount_centavos: row.get(6)?,
+                currency: row.get(7)?,
+                method: row.get(8)?,
+                status: row.get(9)?,
+                payer_type: row.get(10)?,
+                payer_name: row.get(11)?,
+                provider_reference: row.get(12)?,
+                provisional_receipt_no: row.get(13)?,
+                official_receipt_no: row.get(14)?,
+                paid_at: row.get(15)?,
+                sync_state: row.get(16)?,
+                updated_at: row.get(17)?,
+                gross_fee_centavos: row.get(18)?,
+                vat_exempt_centavos: row.get(19)?,
+                discount_type: row.get(20)?,
+                discount_amount_centavos: row.get(21)?,
+                net_payable_centavos: row.get(22)?,
+                osca_pwd_id: row.get(23)?,
                 is_vat_exempt_applied: is_vat_raw.map(|v| v != 0),
-                remaining_balance_centavos: row.get(24)?,
+                remaining_balance_centavos: row.get(25)?,
             })
         })
         .map_err(|err| format!("Failed querying payments: {err}"))?;
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("Failed reading payment row: {err}"))
+}
+
+fn map_product_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductRecord> {
+    Ok(ProductRecord {
+        id: row.get(0)?,
+        organization_id: row.get(1)?,
+        name: row.get(2)?,
+        sku: row.get(3)?,
+        barcode: row.get(4)?,
+        category: row.get(5)?,
+        unit: row.get(6)?,
+        cost_price_centavos: row.get(7)?,
+        selling_price_centavos: row.get(8)?,
+        track_inventory: row.get::<_, i64>(9)? != 0,
+        stock_on_hand: row.get(10)?,
+        low_stock_threshold: row.get(11)?,
+        is_active: row.get::<_, i64>(12)? != 0,
+        notes: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+pub fn list_products(
+    conn: &Connection,
+    filter: Option<ProductFilterInput>,
+) -> Result<Vec<ProductRecord>, String> {
+    let search = filter
+        .as_ref()
+        .and_then(|f| f.search.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+    let category = filter
+        .as_ref()
+        .and_then(|f| f.category.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(ToOwned::to_owned);
+    let status = filter
+        .as_ref()
+        .and_then(|f| f.status.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(ToOwned::to_owned);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, organization_id, name, sku, barcode, category, unit,
+                    cost_price_centavos, selling_price_centavos, track_inventory,
+                    stock_on_hand, low_stock_threshold, is_active, notes, updated_at
+             FROM products_cache
+             WHERE is_active = 1
+               AND (?1 IS NULL
+                    OR LOWER(name) LIKE ?1
+                    OR LOWER(COALESCE(sku, '')) LIKE ?1
+                    OR LOWER(COALESCE(barcode, '')) LIKE ?1
+                    OR LOWER(COALESCE(category, '')) LIKE ?1)
+               AND (?2 IS NULL OR category = ?2)
+               AND (
+                    ?3 IS NULL
+                    OR (?3 = 'low_stock' AND track_inventory = 1 AND stock_on_hand > 0 AND stock_on_hand <= low_stock_threshold)
+                    OR (?3 = 'out_of_stock' AND track_inventory = 1 AND stock_on_hand <= 0)
+                    OR (?3 = 'untracked' AND track_inventory = 0)
+               )
+             ORDER BY LOWER(name) ASC",
+        )
+        .map_err(|err| format!("Failed preparing products query: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![search, category, status], map_product_row)
+        .map_err(|err| format!("Failed querying products: {err}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading product row: {err}"))
+}
+
+pub fn get_inventory_summary(conn: &Connection) -> Result<InventorySummary, String> {
+    let (active_products_count, low_stock_count, out_of_stock_count): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN track_inventory = 1 AND stock_on_hand > 0 AND stock_on_hand <= low_stock_threshold THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN track_inventory = 1 AND stock_on_hand <= 0 THEN 1 ELSE 0 END), 0)
+             FROM products_cache
+             WHERE is_active = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|err| format!("Failed computing inventory KPIs: {err}"))?;
+
+    let pending_movements_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inventory_movements_cache WHERE sync_status = 'pending'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed counting pending inventory movements: {err}"))?;
+
+    let mut cat_stmt = conn
+        .prepare(
+            "SELECT DISTINCT category
+             FROM products_cache
+             WHERE is_active = 1 AND category IS NOT NULL AND TRIM(category) != ''
+             ORDER BY LOWER(category) ASC",
+        )
+        .map_err(|err| format!("Failed preparing product categories query: {err}"))?;
+
+    let categories = cat_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|err| format!("Failed querying product categories: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading product category: {err}"))?;
+
+    Ok(InventorySummary {
+        active_products_count,
+        low_stock_count,
+        out_of_stock_count,
+        pending_movements_count,
+        categories,
+    })
+}
+
+pub fn get_product_detail(conn: &Connection, product_id: &str) -> Result<ProductDetail, String> {
+    let product = conn
+        .query_row(
+            "SELECT id, organization_id, name, sku, barcode, category, unit,
+                    cost_price_centavos, selling_price_centavos, track_inventory,
+                    stock_on_hand, low_stock_threshold, is_active, notes, updated_at
+             FROM products_cache
+             WHERE id = ?1",
+            params![product_id],
+            map_product_row,
+        )
+        .optional()
+        .map_err(|err| format!("Failed loading product detail: {err}"))?
+        .ok_or_else(|| "Product not found in local catalog.".to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, server_id, organization_id, product_id, user_id, actor_name,
+                    idempotency_key, type, quantity_delta, balance_after,
+                    unit_cost_centavos, reference_type, reference_id, notes,
+                    occurred_at, sync_status
+             FROM inventory_movements_cache
+             WHERE product_id = ?1
+             ORDER BY occurred_at DESC, rowid DESC
+             LIMIT 100",
+        )
+        .map_err(|err| format!("Failed preparing inventory movements query: {err}"))?;
+
+    let movements = stmt
+        .query_map(params![product_id], |row| {
+            Ok(InventoryMovementRecord {
+                id: row.get(0)?,
+                server_id: row.get(1)?,
+                organization_id: row.get(2)?,
+                product_id: row.get(3)?,
+                user_id: row.get(4)?,
+                actor_name: row.get(5)?,
+                idempotency_key: row.get(6)?,
+                movement_type: row.get(7)?,
+                quantity_delta: row.get(8)?,
+                balance_after: row.get(9)?,
+                unit_cost_centavos: row.get(10)?,
+                reference_type: row.get(11)?,
+                reference_id: row.get(12)?,
+                notes: row.get(13)?,
+                occurred_at: row.get(14)?,
+                sync_status: row.get(15)?,
+            })
+        })
+        .map_err(|err| format!("Failed querying inventory movements: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading inventory movement row: {err}"))?;
+
+    Ok(ProductDetail { product, movements })
 }
 
 pub fn get_client_detail(conn: &Connection, client_id: &str) -> Result<ClientDetail, String> {
@@ -1481,7 +1665,7 @@ mod tests {
                 r.get(0)
             })
             .expect("backup schema version");
-        assert_eq!(schema_v, 2);
+        assert_eq!(schema_v, migrations::LATEST_SCHEMA_VERSION);
 
         drop(backup_conn);
         drop(conn);
@@ -1508,7 +1692,7 @@ mod tests {
         let serialized = serde_json::to_string(&diag).expect("serialize diagnostics");
 
         assert_eq!(diag.api_host, "https://clinic.folix.ph:8443");
-        assert_eq!(diag.schema_version, 2);
+        assert_eq!(diag.schema_version, migrations::LATEST_SCHEMA_VERSION);
         assert!(!serialized.contains("super-secret-sanctum-token"));
         assert!(!serialized.contains("user:pass"));
         assert!(!serialized.contains("secret=xyz"));
