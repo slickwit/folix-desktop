@@ -28,7 +28,7 @@ Open `src-tauri/tauri.conf.json` and update `plugins.updater`:
   "updater": {
     "pubkey": "<PASTE_CONTENTS_OF_folix-desktop.key.pub>",
     "endpoints": [
-      "https://github.com/folix-ph/folix-desktop/releases/latest/download/latest.json"
+      "https://github.com/slickwit/folix-desktop/releases/latest/download/latest.json"
     ],
     "windows": {
       "installMode": "passive"
@@ -37,7 +37,7 @@ Open `src-tauri/tauri.conf.json` and update `plugins.updater`:
 }
 ```
 
-_(Replace `folix-ph/folix-desktop` with your actual release repository if different.)_
+_(Replace `slickwit/folix-desktop` with your actual release repository if different.)_
 
 ## 3. Environment Variables for Signed Releases
 
@@ -73,15 +73,15 @@ Upload `latest.json` alongside your release artifacts on GitHub Releases (`relea
     "platforms": {
         "windows-x86_64": {
             "signature": "<CONTENTS_OF_NSIS_SETUP_EXE_SIG>",
-            "url": "https://github.com/folix-ph/folix-desktop/releases/download/v0.4.0/Folix.Desktop_0.4.0_x64-setup.exe"
+            "url": "https://github.com/slickwit/folix-desktop/releases/download/v0.4.0/Folix.Desktop_0.4.0_x64-setup.exe"
         },
         "darwin-aarch64": {
             "signature": "<CONTENTS_OF_APP_TAR_GZ_SIG>",
-            "url": "https://github.com/folix-ph/folix-desktop/releases/download/v0.4.0/Folix.Desktop_aarch64.app.tar.gz"
+            "url": "https://github.com/slickwit/folix-desktop/releases/download/v0.4.0/Folix.Desktop_aarch64.app.tar.gz"
         },
         "darwin-x86_64": {
             "signature": "<CONTENTS_OF_APP_TAR_GZ_SIG>",
-            "url": "https://github.com/folix-ph/folix-desktop/releases/download/v0.4.0/Folix.Desktop_x64.app.tar.gz"
+            "url": "https://github.com/slickwit/folix-desktop/releases/download/v0.4.0/Folix.Desktop_x64.app.tar.gz"
         }
     }
 }

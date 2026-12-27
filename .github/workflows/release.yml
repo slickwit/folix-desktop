@@ -1,0 +1,160 @@
+name: Release
+
+on:
+    push:
+        tags:
+            - 'v*'
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+jobs:
+    verify-frontend:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 26
+                  cache: pnpm
+            - name: Install frontend dependencies
+              run: pnpm install --frozen-lockfile
+            - name: Run typecheck, lint, and format check
+              run: pnpm check
+            - name: Build frontend
+              run: pnpm build
+
+    verify-rust:
+        runs-on: windows-latest
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install Rust stable
+              uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: clippy
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: src-tauri
+            - name: Run Clippy
+              run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+            - name: Run Rust unit tests
+              run: cargo test --manifest-path src-tauri/Cargo.toml
+
+    publish-tauri:
+        needs: [verify-frontend, verify-rust]
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - platform: macos-latest
+                      is_macos: true
+                    - platform: windows-latest
+                      is_macos: false
+
+        runs-on: ${{ matrix.platform }}
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 26
+                  cache: pnpm
+
+            - name: Install Rust stable
+              uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: ${{ matrix.is_macos && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: src-tauri
+
+            - name: Install frontend dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Configure macOS deployment target
+              if: matrix.is_macos
+              run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+
+            - name: Enable signed updater artifacts when signing key is configured
+              shell: bash
+              env:
+                  HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+              run: |
+                  if [ "$HAS_SIGNING_KEY" = "true" ]; then
+                    echo "UPDATER_ARGS=--config src-tauri/tauri.release.conf.json" >> "$GITHUB_ENV"
+                  else
+                    echo "UPDATER_ARGS=" >> "$GITHUB_ENV"
+                  fi
+
+            - name: Build and upload Windows Tauri bundles
+              if: '!matrix.is_macos'
+              uses: tauri-apps/tauri-action@v0
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+                  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+              with:
+                  tagName: v__VERSION__
+                  releaseName: Folix Desktop v__VERSION__
+                  releaseBody: |
+                      ## Folix Desktop v__VERSION__
+
+                      See the assets below to download the installer for your platform:
+                      - **Windows (x64):** `.exe` (NSIS installer) or `.msi`
+                      - **macOS (Apple Silicon):** `_aarch64.dmg`
+                      - **macOS (Intel):** `_x64.dmg`
+                  releaseDraft: true
+                  prerelease: false
+                  args: ${{ env.UPDATER_ARGS }}
+
+            - name: Build and upload macOS Apple Silicon (aarch64) bundle
+              if: matrix.is_macos
+              uses: tauri-apps/tauri-action@v0
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+                  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+              with:
+                  tagName: v__VERSION__
+                  releaseName: Folix Desktop v__VERSION__
+                  releaseBody: |
+                      ## Folix Desktop v__VERSION__
+
+                      See the assets below to download the installer for your platform:
+                      - **Windows (x64):** `.exe` (NSIS installer) or `.msi`
+                      - **macOS (Apple Silicon):** `_aarch64.dmg`
+                      - **macOS (Intel):** `_x64.dmg`
+                  releaseDraft: true
+                  prerelease: false
+                  args: --target aarch64-apple-darwin ${{ env.UPDATER_ARGS }}
+
+            - name: Build and upload macOS Intel (x64) bundle
+              if: matrix.is_macos
+              uses: tauri-apps/tauri-action@v0
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+                  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+              with:
+                  tagName: v__VERSION__
+                  releaseName: Folix Desktop v__VERSION__
+                  releaseBody: |
+                      ## Folix Desktop v__VERSION__
+
+                      See the assets below to download the installer for your platform:
+                      - **Windows (x64):** `.exe` (NSIS installer) or `.msi`
+                      - **macOS (Apple Silicon):** `_aarch64.dmg`
+                      - **macOS (Intel):** `_x64.dmg`
+                  releaseDraft: true
+                  prerelease: false
+                  args: --target x86_64-apple-darwin ${{ env.UPDATER_ARGS }}
