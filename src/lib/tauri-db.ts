@@ -10,8 +10,10 @@ import type {
     BootstrapPayload,
     ClientDetail,
     ClientRecord,
+    CounterSaleRecord,
     CreateAppointmentInput,
     CreateClientInput,
+    CreateCounterSaleInput,
     CreatePaymentInput,
     CreateServiceRecordInput,
     DailyCloseoutSummary,
@@ -31,6 +33,7 @@ import type {
     SyncOperationResult,
     UpdateAppointmentStatusInput,
     UpdateClientInput,
+    VoidCounterSaleInput,
     WorkspaceSnapshot,
 } from '@/types/folix';
 
@@ -531,6 +534,52 @@ export async function createPaymentLocal(
     throw new Error('Local SQLite writes require the Tauri desktop runtime.');
 }
 
+export async function listCounterSales(
+    search?: string,
+    statusFilter?: string,
+): Promise<CounterSaleRecord[]> {
+    if (isTauriRuntime()) {
+        return invoke<CounterSaleRecord[]>('list_counter_sales', {
+            search: search ?? null,
+            statusFilter: statusFilter ?? null,
+        });
+    }
+    return [];
+}
+
+export async function getClientUnpaidServiceRecords(
+    clientId: string,
+): Promise<ServiceRecordRow[]> {
+    if (isTauriRuntime()) {
+        return invoke<ServiceRecordRow[]>('get_client_unpaid_service_records', {
+            clientId,
+        });
+    }
+    return [];
+}
+
+export async function createLocalCounterSale(
+    input: CreateCounterSaleInput,
+): Promise<CounterSaleRecord> {
+    if (isTauriRuntime()) {
+        return invoke<CounterSaleRecord>('create_local_counter_sale', {
+            input,
+        });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
+export async function voidLocalCounterSale(
+    input: VoidCounterSaleInput,
+): Promise<CounterSaleRecord> {
+    if (isTauriRuntime()) {
+        return invoke<CounterSaleRecord>('void_local_counter_sale', {
+            input,
+        });
+    }
+    throw new Error('Local SQLite writes require the Tauri desktop runtime.');
+}
+
 export async function getDeviceSettings(): Promise<DeviceSettings> {
     const raw = isTauriRuntime()
         ? await invoke<string | null>('get_device_settings')
@@ -601,6 +650,11 @@ export async function getDailyCloseoutSummary(
         syncedPaymentCount: 0,
         pendingPaymentCount: 0,
         provisionalPaymentCount: 0,
+        serviceRevenueCentavos: 0,
+        retailRevenueCentavos: 0,
+        completedSlipsCount: 0,
+        voidedSlipsCount: 0,
+        pendingCounterSalesCount: 0,
     };
 }
 
@@ -612,7 +666,7 @@ export async function getSupportDiagnostics(): Promise<SupportDiagnostics> {
     const meta = readBrowserMeta();
     const outbox = readBrowserOutbox();
     return {
-        appVersion: '0.5.0',
+        appVersion: '0.6.0',
         os: 'browser',
         arch: 'preview',
         deviceId: meta.deviceId,

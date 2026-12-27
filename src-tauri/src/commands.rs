@@ -2,12 +2,13 @@ use tauri::State;
 
 use crate::db::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput,
-    BootstrapPayload, ClientDetail, ClientRecord, CreateAppointmentInput, CreateClientInput,
-    CreatePaymentInput, CreateServiceRecordInput, DailyCloseoutSummary, EnqueueOutboxInput,
-    InventoryMovementRecord, InventorySummary, OutboxItem, PaymentRow, ProductDetail,
-    ProductFilterInput, ProductRecord, RecordInventoryMovementInput, RestoreBackupResult,
-    ServiceRecordRow, SupportDiagnostics, SyncOperationResult, UpdateAppointmentStatusInput,
-    UpdateClientInput, WorkspaceSnapshot,
+    BootstrapPayload, ClientDetail, ClientRecord, CounterSaleRecord, CreateAppointmentInput,
+    CreateClientInput, CreateCounterSaleInput, CreatePaymentInput, CreateServiceRecordInput,
+    DailyCloseoutSummary, EnqueueOutboxInput, InventoryMovementRecord, InventorySummary,
+    OutboxItem, PaymentRow, ProductDetail, ProductFilterInput, ProductRecord,
+    RecordInventoryMovementInput, RestoreBackupResult, ServiceRecordRow, SupportDiagnostics,
+    SyncOperationResult, UpdateAppointmentStatusInput, UpdateClientInput, VoidCounterSaleInput,
+    WorkspaceSnapshot,
 };
 use crate::db::{mutations, queries, reconcile, DbState};
 
@@ -221,6 +222,27 @@ pub fn get_product_detail(
     with_db(&state, |conn| queries::get_product_detail(conn, &product_id))
 }
 
+#[tauri::command]
+pub fn list_counter_sales(
+    state: State<'_, DbState>,
+    search: Option<String>,
+    status_filter: Option<String>,
+) -> Result<Vec<CounterSaleRecord>, String> {
+    with_db(&state, |conn| {
+        queries::list_counter_sales(conn, search.as_deref(), status_filter.as_deref())
+    })
+}
+
+#[tauri::command]
+pub fn get_client_unpaid_service_records(
+    state: State<'_, DbState>,
+    client_id: String,
+) -> Result<Vec<ServiceRecordRow>, String> {
+    with_db(&state, |conn| {
+        queries::get_client_unpaid_service_records(conn, &client_id)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Atomic Local-First Mutations
 // ---------------------------------------------------------------------------
@@ -286,6 +308,26 @@ pub fn record_local_inventory_movement(
 ) -> Result<InventoryMovementRecord, String> {
     with_db_mut(&state, |conn| {
         mutations::record_local_inventory_movement(conn, input)
+    })
+}
+
+#[tauri::command]
+pub fn create_local_counter_sale(
+    state: State<'_, DbState>,
+    input: CreateCounterSaleInput,
+) -> Result<CounterSaleRecord, String> {
+    with_db_mut(&state, |conn| {
+        mutations::create_local_counter_sale(conn, input)
+    })
+}
+
+#[tauri::command]
+pub fn void_local_counter_sale(
+    state: State<'_, DbState>,
+    input: VoidCounterSaleInput,
+) -> Result<CounterSaleRecord, String> {
+    with_db_mut(&state, |conn| {
+        mutations::void_local_counter_sale(conn, input)
     })
 }
 

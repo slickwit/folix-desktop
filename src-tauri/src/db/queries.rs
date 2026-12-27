@@ -7,11 +7,11 @@ use uuid::Uuid;
 use super::migrations;
 use super::models::{
     AppBootstrapState, AppointmentFilterInput, AppointmentRecord, AuthSessionInput, ClientDetail,
-    ClientRecord, DailyCloseoutSummary, DiscountBreakdown, EnqueueOutboxInput,
-    InventoryMovementRecord, InventorySummary, OrganizationRecord, OutboxItem,
-    PaymentMethodBreakdown, PaymentRow, ProductDetail, ProductFilterInput, ProductRecord,
-    ProviderRecord, RestoreBackupResult, ServiceCatalogRecord, ServiceRecordRow,
-    SupportDiagnostics, WorkspaceSnapshot,
+    ClientRecord, CounterSaleItemRecord, CounterSalePaymentRecord, CounterSaleRecord,
+    DailyCloseoutSummary, DiscountBreakdown, EnqueueOutboxInput, InventoryMovementRecord,
+    InventorySummary, OrganizationRecord, OutboxItem, PaymentMethodBreakdown, PaymentRow,
+    ProductDetail, ProductFilterInput, ProductRecord, ProviderRecord, RestoreBackupResult,
+    ServiceCatalogRecord, ServiceRecordRow, SupportDiagnostics, WorkspaceSnapshot,
 };
 use super::open_and_initialize_db;
 use super::token_store;
@@ -852,7 +852,9 @@ pub fn list_payments(
 
     let mut stmt = conn
         .prepare(
-            "SELECT pay.id, pay.service_record_id, pay.counter_sale_id, pay.client_id, COALESCE(c.full_name, ''),
+            "SELECT pay.id, pay.service_record_id, pay.counter_sale_id,
+                    COALESCE(NULLIF(cs.slip_number, ''), cs.provisional_slip_number),
+                    pay.client_id, COALESCE(c.full_name, ''),
                     sr.service_name, pay.amount_centavos, pay.currency, pay.method,
                     pay.status, pay.payer_type, pay.payer_name, pay.provider_reference,
                     pay.provisional_receipt_no, pay.official_receipt_no, pay.paid_at,
@@ -867,6 +869,7 @@ pub fn list_payments(
              FROM payments_cache pay
              LEFT JOIN clients_cache c ON c.id = pay.client_id
              LEFT JOIN service_records_cache sr ON sr.id = pay.service_record_id
+             LEFT JOIN counter_sales_cache cs ON cs.id = pay.counter_sale_id
              LEFT JOIN (
                  SELECT service_record_id, SUM(amount_centavos) AS total_paid
                  FROM payments_cache
@@ -878,6 +881,8 @@ pub fn list_payments(
                     OR LOWER(COALESCE(c.full_name, '')) LIKE ?2
                     OR LOWER(COALESCE(pay.official_receipt_no, '')) LIKE ?2
                     OR LOWER(COALESCE(pay.provisional_receipt_no, '')) LIKE ?2
+                    OR LOWER(COALESCE(cs.slip_number, '')) LIKE ?2
+                    OR LOWER(COALESCE(cs.provisional_slip_number, '')) LIKE ?2
                     OR LOWER(COALESCE(sr.service_name, '')) LIKE ?2
                     OR LOWER(pay.method) LIKE ?2)
              ORDER BY pay.paid_at DESC",
@@ -886,34 +891,35 @@ pub fn list_payments(
 
     let rows = stmt
         .query_map(params![cid, like], |row| {
-            let is_vat_raw: Option<i64> = row.get(24)?;
+            let is_vat_raw: Option<i64> = row.get(25)?;
             Ok(PaymentRow {
                 id: row.get(0)?,
                 service_record_id: row.get(1)?,
                 counter_sale_id: row.get(2)?,
-                client_id: row.get(3)?,
-                client_name: row.get(4)?,
-                service_name: row.get(5)?,
-                amount_centavos: row.get(6)?,
-                currency: row.get(7)?,
-                method: row.get(8)?,
-                status: row.get(9)?,
-                payer_type: row.get(10)?,
-                payer_name: row.get(11)?,
-                provider_reference: row.get(12)?,
-                provisional_receipt_no: row.get(13)?,
-                official_receipt_no: row.get(14)?,
-                paid_at: row.get(15)?,
-                sync_state: row.get(16)?,
-                updated_at: row.get(17)?,
-                gross_fee_centavos: row.get(18)?,
-                vat_exempt_centavos: row.get(19)?,
-                discount_type: row.get(20)?,
-                discount_amount_centavos: row.get(21)?,
-                net_payable_centavos: row.get(22)?,
-                osca_pwd_id: row.get(23)?,
+                counter_sale_slip_number: row.get(3)?,
+                client_id: row.get(4)?,
+                client_name: row.get(5)?,
+                service_name: row.get(6)?,
+                amount_centavos: row.get(7)?,
+                currency: row.get(8)?,
+                method: row.get(9)?,
+                status: row.get(10)?,
+                payer_type: row.get(11)?,
+                payer_name: row.get(12)?,
+                provider_reference: row.get(13)?,
+                provisional_receipt_no: row.get(14)?,
+                official_receipt_no: row.get(15)?,
+                paid_at: row.get(16)?,
+                sync_state: row.get(17)?,
+                updated_at: row.get(18)?,
+                gross_fee_centavos: row.get(19)?,
+                vat_exempt_centavos: row.get(20)?,
+                discount_type: row.get(21)?,
+                discount_amount_centavos: row.get(22)?,
+                net_payable_centavos: row.get(23)?,
+                osca_pwd_id: row.get(24)?,
                 is_vat_exempt_applied: is_vat_raw.map(|v| v != 0),
-                remaining_balance_centavos: row.get(25)?,
+                remaining_balance_centavos: row.get(26)?,
             })
         })
         .map_err(|err| format!("Failed querying payments: {err}"))?;
@@ -1098,6 +1104,167 @@ pub fn get_product_detail(conn: &Connection, product_id: &str) -> Result<Product
     Ok(ProductDetail { product, movements })
 }
 
+pub fn list_counter_sales(
+    conn: &Connection,
+    search: Option<&str>,
+    status_filter: Option<&str>,
+) -> Result<Vec<CounterSaleRecord>, String> {
+    let like = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+    let status = status_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(ToOwned::to_owned);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT cs.id, cs.server_id, cs.organization_id, cs.client_id,
+                    c.full_name, c.phone, cs.user_id, p.name,
+                    cs.idempotency_key, cs.slip_number, cs.provisional_slip_number,
+                    cs.status, cs.retail_gross_centavos, cs.retail_vat_exempt_centavos,
+                    cs.retail_discount_centavos, cs.retail_net_centavos,
+                    cs.service_settlement_centavos, cs.grand_total_centavos,
+                    cs.total_paid_centavos, cs.change_centavos,
+                    cs.discount_type, cs.discount_value, cs.osca_pwd_id,
+                    cs.tax_status_snapshot, cs.notes, cs.completed_at,
+                    cs.voided_at, cs.voided_by, cs.void_reason,
+                    cs.sync_status, cs.updated_at
+             FROM counter_sales_cache cs
+             LEFT JOIN clients_cache c ON c.id = cs.client_id
+             LEFT JOIN providers_cache p ON p.id = cs.user_id
+             WHERE (?1 IS NULL OR cs.status = ?1)
+               AND (?2 IS NULL
+                    OR LOWER(COALESCE(cs.slip_number, '')) LIKE ?2
+                    OR LOWER(COALESCE(cs.provisional_slip_number, '')) LIKE ?2
+                    OR LOWER(COALESCE(c.full_name, '')) LIKE ?2
+                    OR LOWER(COALESCE(cs.notes, '')) LIKE ?2)
+             ORDER BY cs.completed_at DESC, cs.rowid DESC
+             LIMIT 200",
+        )
+        .map_err(|err| format!("Failed preparing counter_sales query: {err}"))?;
+
+    let mut sales = stmt
+        .query_map(params![status, like], |row| {
+            Ok(CounterSaleRecord {
+                id: row.get(0)?,
+                server_id: row.get(1)?,
+                organization_id: row.get(2)?,
+                client_id: row.get(3)?,
+                client_name: row.get(4)?,
+                client_phone: row.get(5)?,
+                user_id: row.get(6)?,
+                cashier_name: row.get(7)?,
+                idempotency_key: row.get(8)?,
+                slip_number: row.get(9)?,
+                provisional_slip_number: row.get(10)?,
+                status: row.get(11)?,
+                retail_gross_centavos: row.get(12)?,
+                retail_vat_exempt_centavos: row.get(13)?,
+                retail_discount_centavos: row.get(14)?,
+                retail_net_centavos: row.get(15)?,
+                service_settlement_centavos: row.get(16)?,
+                grand_total_centavos: row.get(17)?,
+                total_paid_centavos: row.get(18)?,
+                change_centavos: row.get(19)?,
+                discount_type: row.get(20)?,
+                discount_value: row.get(21)?,
+                osca_pwd_id: row.get(22)?,
+                tax_status_snapshot: row.get(23)?,
+                notes: row.get(24)?,
+                completed_at: row.get(25)?,
+                voided_at: row.get(26)?,
+                voided_by: row.get(27)?,
+                void_reason: row.get(28)?,
+                sync_status: row.get(29)?,
+                updated_at: row.get(30)?,
+                items: Vec::new(),
+                payments: Vec::new(),
+            })
+        })
+        .map_err(|err| format!("Failed querying counter_sales: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed reading counter_sale row: {err}"))?;
+
+    let mut item_stmt = conn
+        .prepare(
+            "SELECT id, counter_sale_id, item_type, product_id, service_record_id,
+                    description, sku_snapshot, unit_snapshot, quantity,
+                    unit_price_centavos, unit_cost_centavos, line_total_centavos
+             FROM counter_sale_items_cache
+             WHERE counter_sale_id = ?1
+             ORDER BY rowid ASC",
+        )
+        .map_err(|err| format!("Failed preparing counter_sale_items query: {err}"))?;
+
+    let mut pay_stmt = conn
+        .prepare(
+            "SELECT id, counter_sale_id, method, amount_centavos,
+                    tendered_centavos, change_centavos, reference_no
+             FROM counter_sale_payments_cache
+             WHERE counter_sale_id = ?1
+             ORDER BY rowid ASC",
+        )
+        .map_err(|err| format!("Failed preparing counter_sale_payments query: {err}"))?;
+
+    for sale in &mut sales {
+        sale.items = item_stmt
+            .query_map(params![sale.id], |row| {
+                Ok(CounterSaleItemRecord {
+                    id: row.get(0)?,
+                    counter_sale_id: row.get(1)?,
+                    item_type: row.get(2)?,
+                    product_id: row.get(3)?,
+                    service_record_id: row.get(4)?,
+                    description: row.get(5)?,
+                    sku_snapshot: row.get(6)?,
+                    unit_snapshot: row.get(7)?,
+                    quantity: row.get(8)?,
+                    unit_price_centavos: row.get(9)?,
+                    unit_cost_centavos: row.get(10)?,
+                    line_total_centavos: row.get(11)?,
+                })
+            })
+            .map_err(|err| format!("Failed querying counter_sale_items: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Failed reading counter_sale_item: {err}"))?;
+
+        sale.payments = pay_stmt
+            .query_map(params![sale.id], |row| {
+                Ok(CounterSalePaymentRecord {
+                    id: row.get(0)?,
+                    counter_sale_id: row.get(1)?,
+                    method: row.get(2)?,
+                    amount_centavos: row.get(3)?,
+                    tendered_centavos: row.get(4)?,
+                    change_centavos: row.get(5)?,
+                    reference_no: row.get(6)?,
+                })
+            })
+            .map_err(|err| format!("Failed querying counter_sale_payments: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Failed reading counter_sale_payment: {err}"))?;
+    }
+
+    Ok(sales)
+}
+
+pub fn get_client_unpaid_service_records(
+    conn: &Connection,
+    client_id: &str,
+) -> Result<Vec<ServiceRecordRow>, String> {
+    let trimmed = client_id.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records = list_service_records(conn, None, Some(trimmed))?;
+    Ok(records
+        .into_iter()
+        .filter(|sr| sr.remaining_balance_centavos > 0)
+        .collect())
+}
+
 pub fn get_client_detail(conn: &Connection, client_id: &str) -> Result<ClientDetail, String> {
     let client = conn
         .query_row(
@@ -1175,17 +1342,23 @@ pub fn get_daily_closeout_summary(
         .unwrap_or_else(|| "PHP".to_string());
 
     let mut total_collected_centavos: i64 = 0;
+    let mut service_revenue_centavos: i64 = 0;
+    let mut retail_revenue_centavos: i64 = 0;
     let mut payment_count: i64 = 0;
     let mut synced_payment_count: i64 = 0;
     let mut pending_payment_count: i64 = 0;
     let mut provisional_payment_count: i64 = 0;
+    let mut completed_slips_count: i64 = 0;
+    let mut voided_slips_count: i64 = 0;
+    let mut pending_counter_sales_count: i64 = 0;
     let mut method_totals: BTreeMap<String, (i64, i64)> = BTreeMap::new();
 
+    // 1. Standalone confirmed service payments (exclude counter-sale linked rows to avoid double counting).
     let mut pay_stmt = conn
         .prepare(
             "SELECT method, amount_centavos, paid_at, sync_state, official_receipt_no
              FROM payments_cache
-             WHERE status != 'voided'",
+             WHERE status != 'voided' AND counter_sale_id IS NULL",
         )
         .map_err(|err| format!("Failed preparing daily closeout payments query: {err}"))?;
 
@@ -1208,6 +1381,7 @@ pub fn get_daily_closeout_summary(
             continue;
         }
         total_collected_centavos += amount;
+        service_revenue_centavos += amount;
         payment_count += 1;
         if sync_state == "synced" {
             synced_payment_count += 1;
@@ -1227,6 +1401,96 @@ pub fn get_daily_closeout_summary(
         let entry = method_totals.entry(key).or_insert((0, 0));
         entry.0 += 1;
         entry.1 += amount;
+    }
+
+    // 2. Counter Checkout slips & split tenders (single source of truth for retail + linked settlements).
+    let mut sale_stmt = conn
+        .prepare(
+            "SELECT id, status, retail_net_centavos, service_settlement_centavos,
+                    grand_total_centavos, completed_at, sync_status, slip_number
+             FROM counter_sales_cache",
+        )
+        .map_err(|err| format!("Failed preparing daily closeout counter_sales query: {err}"))?;
+
+    let sale_rows = sale_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .map_err(|err| format!("Failed querying daily closeout counter_sales: {err}"))?;
+
+    let mut sale_pay_stmt = conn
+        .prepare(
+            "SELECT method, amount_centavos
+             FROM counter_sale_payments_cache
+             WHERE counter_sale_id = ?1",
+        )
+        .map_err(|err| format!("Failed preparing closeout counter_sale_payments query: {err}"))?;
+
+    for row in sale_rows {
+        let (
+            sale_id,
+            status,
+            retail_net,
+            service_settlement,
+            grand_total,
+            completed_at,
+            sync_status,
+            slip_number,
+        ) = row.map_err(|err| format!("Failed reading closeout counter_sale row: {err}"))?;
+        if !matches_local_date(&completed_at, target) {
+            continue;
+        }
+        if sync_status != "synced" {
+            pending_counter_sales_count += 1;
+        }
+        if status == "voided" {
+            voided_slips_count += 1;
+            continue;
+        }
+        completed_slips_count += 1;
+        retail_revenue_centavos += retail_net;
+        service_revenue_centavos += service_settlement;
+        total_collected_centavos += grand_total;
+
+        let is_synced = sync_status == "synced";
+        let has_official_slip = slip_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+
+        let sp_rows = sale_pay_stmt
+            .query_map(params![sale_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|err| format!("Failed querying closeout sale payments: {err}"))?;
+
+        for sp in sp_rows {
+            let (method, amount) =
+                sp.map_err(|err| format!("Failed reading closeout sale payment: {err}"))?;
+            payment_count += 1;
+            if is_synced {
+                synced_payment_count += 1;
+            } else {
+                pending_payment_count += 1;
+            }
+            if !has_official_slip {
+                provisional_payment_count += 1;
+            }
+            let key = method.trim().to_lowercase();
+            let entry = method_totals.entry(key).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += amount;
+        }
     }
 
     let method_order = ["cash", "gcash", "card", "bank_transfer", "hmo", "other"];
@@ -1330,6 +1594,11 @@ pub fn get_daily_closeout_summary(
         synced_payment_count,
         pending_payment_count,
         provisional_payment_count,
+        service_revenue_centavos,
+        retail_revenue_centavos,
+        completed_slips_count,
+        voided_slips_count,
+        pending_counter_sales_count,
     })
 }
 

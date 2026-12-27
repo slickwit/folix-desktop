@@ -27,6 +27,8 @@ export const SYNC_QUERY_KEYS = [
     ['products'],
     ['inventory-summary'],
     ['product-detail'],
+    ['counter-sales'],
+    ['daily-closeout'],
     ['sync-outbox'],
     ['app-bootstrap'],
 ] as const;

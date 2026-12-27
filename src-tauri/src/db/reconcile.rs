@@ -671,6 +671,7 @@ fn upsert_counter_sale_tx(
     org_id: &str,
     s: &Value,
     local_id_hint: Option<&str>,
+    force_synced: bool,
 ) -> Result<(), String> {
     let server_id = json_str(s, "id").ok_or_else(|| "Counter sale payload missing id.".to_string())?;
     let client_id = json_str(s, "client_id");
@@ -697,6 +698,19 @@ fn upsert_counter_sale_tx(
     let voided_by = json_str(s, "voided_by");
     let void_reason = json_str(s, "void_reason");
     let updated_at = json_str(s, "updated_at").unwrap_or_else(|| completed_at.clone());
+
+    if !force_synced {
+        let local_pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM counter_sales_cache WHERE id = ?1 AND sync_status = 'pending')",
+                params![server_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if local_pending {
+            return Ok(());
+        }
+    }
 
     let mut preserved_prov: Option<String> = None;
     if let Some(hint) = local_id_hint {
@@ -999,7 +1013,7 @@ pub fn apply_bootstrap_payload(
     }
 
     for sale in &payload.counter_sales {
-        upsert_counter_sale_tx(&tx, &org_id, sale, None)?;
+        upsert_counter_sale_tx(&tx, &org_id, sale, None, false)?;
     }
 
     for id in &payload.deleted_ids.providers {
@@ -1192,6 +1206,16 @@ fn cascade_id_remap_tx(
                 params![server_id, local_id],
             )
             .map_err(|err| format!("Failed remapping payments counter_sale_id: {err}"))?;
+            tx.execute(
+                "UPDATE inventory_movements_cache
+                 SET reference_id = ?1
+                 WHERE reference_type IN ('counter_sale', 'counter_sale_void')
+                   AND reference_id = ?2",
+                params![server_id, local_id],
+            )
+            .map_err(|err| {
+                format!("Failed remapping inventory_movements reference_id: {err}")
+            })?;
         }
         _ => {}
     }
@@ -1219,6 +1243,7 @@ fn cascade_id_remap_tx(
         "client" => Some("client_id"),
         "appointment" => Some("appointment_id"),
         "service_record" => Some("service_record_id"),
+        "counter_sale" => Some("counter_sale_id"),
         _ => None,
     };
 
@@ -1232,13 +1257,34 @@ fn cascade_id_remap_tx(
         }
 
         let mut new_payload_json = row_payload_json.clone();
-        if let Some(field) = fk_field
-            && let Ok(mut parsed) = serde_json::from_str::<Value>(&row_payload_json)
-            && let Some(obj) = parsed.as_object_mut()
-            && obj.get(field).and_then(|v| v.as_str()) == Some(local_id)
-        {
-            obj.insert(field.to_string(), Value::String(server_id.to_string()));
-            if let Ok(updated_json) = serde_json::to_string(&parsed) {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&row_payload_json) {
+            let mut payload_changed = false;
+            if let Some(field) = fk_field
+                && let Some(obj) = parsed.as_object_mut()
+                && obj.get(field).and_then(|v| v.as_str()) == Some(local_id)
+            {
+                obj.insert(field.to_string(), Value::String(server_id.to_string()));
+                payload_changed = true;
+            }
+            if entity_type == "service_record"
+                && row_entity_type == "counter_sale"
+                && let Some(items) = parsed.get_mut("items").and_then(|v| v.as_array_mut())
+            {
+                for item in items {
+                    if let Some(obj) = item.as_object_mut()
+                        && obj.get("service_record_id").and_then(|v| v.as_str()) == Some(local_id)
+                    {
+                        obj.insert(
+                            "service_record_id".to_string(),
+                            Value::String(server_id.to_string()),
+                        );
+                        payload_changed = true;
+                    }
+                }
+            }
+            if payload_changed
+                && let Ok(updated_json) = serde_json::to_string(&parsed)
+            {
                 new_payload_json = updated_json;
                 changed = true;
             }
@@ -1309,45 +1355,129 @@ pub fn apply_sync_results(
                             }
                         }
                         "counter_sale" => {
-                            if let Some(sale) =
-                                record.get("counter_sale").filter(|v| v.is_object())
-                            {
-                                upsert_counter_sale_tx(
-                                    &tx,
-                                    &org_id,
-                                    sale,
-                                    Some(&result.local_id),
-                                )?;
-                            }
-                            if let Some(linked_payments) =
-                                record.get("linked_payments").and_then(|v| v.as_array())
-                            {
-                                for pay in linked_payments {
-                                    upsert_payment_tx(&tx, pay, true)?;
+                            let resolved_sale_id = result
+                                .server_id
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&result.local_id);
+
+                            let has_pending_void: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM sync_outbox
+                                        WHERE entity_type = 'counter_sale'
+                                          AND action = 'void'
+                                          AND entity_id IN (?1, ?2)
+                                          AND status IN ('pending', 'failed', 'conflict')
+                                    )",
+                                    params![result.local_id, resolved_sale_id],
+                                    |row| row.get(0),
+                                )
+                                .unwrap_or(false);
+
+                            let sale_is_voided = record
+                                .get("counter_sale")
+                                .and_then(|s| s.get("status"))
+                                .and_then(|v| v.as_str())
+                                == Some("voided");
+
+                            if !has_pending_void {
+                                if let Some(sale) =
+                                    record.get("counter_sale").filter(|v| v.is_object())
+                                {
+                                    upsert_counter_sale_tx(
+                                        &tx,
+                                        &org_id,
+                                        sale,
+                                        Some(&result.local_id),
+                                        true,
+                                    )?;
+                                }
+
+                                // Replace provisional local linked payments with authoritative server rows.
+                                tx.execute(
+                                    "DELETE FROM payments_cache
+                                     WHERE counter_sale_id IN (?1, ?2)
+                                       AND sync_state = 'pending'",
+                                    params![result.local_id, resolved_sale_id],
+                                )
+                                .map_err(|err| {
+                                    format!("Failed clearing provisional linked payments: {err}")
+                                })?;
+
+                                if let Some(linked_payments) =
+                                    record.get("linked_payments").and_then(|v| v.as_array())
+                                {
+                                    for pay in linked_payments {
+                                        upsert_payment_tx(&tx, pay, true)?;
+                                    }
+                                }
+                            } else {
+                                // Keep local voided state & void_reason intact until pending void syncs.
+                                let server_slip = record
+                                    .get("counter_sale")
+                                    .and_then(|s| json_str(s, "slip_number"));
+                                if let Some(slip) = server_slip {
+                                    let _ = tx.execute(
+                                        "UPDATE counter_sales_cache SET slip_number = ?1 WHERE id = ?2",
+                                        params![slip, resolved_sale_id],
+                                    );
                                 }
                             }
-                            if let Some(restocked) =
-                                record.get("restocked_products").and_then(|v| v.as_array())
-                            {
-                                for prod in restocked {
-                                    upsert_product_tx(&tx, &org_id, prod, true)?;
-                                }
+
+                            // Reconcile provisional local sale movements (keep void_restock pending if void hasn't synced).
+                            tx.execute(
+                                "UPDATE inventory_movements_cache
+                                 SET sync_status = 'synced',
+                                     reference_id = ?2
+                                 WHERE reference_type = 'counter_sale'
+                                   AND reference_id IN (?1, ?2)
+                                   AND sync_status = 'pending'",
+                                params![result.local_id, resolved_sale_id],
+                            )
+                            .map_err(|err| {
+                                format!("Failed marking counter_sale movements synced: {err}")
+                            })?;
+
+                            if sale_is_voided && !has_pending_void {
+                                tx.execute(
+                                    "UPDATE inventory_movements_cache
+                                     SET sync_status = 'synced',
+                                         reference_id = ?2
+                                     WHERE reference_type = 'counter_sale_void'
+                                       AND reference_id IN (?1, ?2)
+                                       AND sync_status = 'pending'",
+                                    params![result.local_id, resolved_sale_id],
+                                )
+                                .map_err(|err| {
+                                    format!("Failed marking counter_sale_void movements synced: {err}")
+                                })?;
                             }
-                            if let Some(warnings) =
-                                record.get("stock_warnings").and_then(|v| v.as_array())
-                            {
-                                for warning in warnings {
-                                    if let (Some(pid), Some(stock)) = (
-                                        json_str(warning, "product_id"),
-                                        json_i64_opt(warning, "stock_on_hand"),
-                                    ) {
-                                        tx.execute(
-                                            "UPDATE products_cache SET stock_on_hand = ?1 WHERE id = ?2",
-                                            params![stock, pid],
-                                        )
-                                        .map_err(|err| {
-                                            format!("Failed applying stock warning balance for {pid}: {err}")
-                                        })?;
+
+                            if !has_pending_void {
+                                if let Some(restocked) =
+                                    record.get("restocked_products").and_then(|v| v.as_array())
+                                {
+                                    for prod in restocked {
+                                        upsert_product_tx(&tx, &org_id, prod, true)?;
+                                    }
+                                }
+                                if let Some(warnings) =
+                                    record.get("stock_warnings").and_then(|v| v.as_array())
+                                {
+                                    for warning in warnings {
+                                        if let (Some(pid), Some(stock)) = (
+                                            json_str(warning, "product_id"),
+                                            json_i64_opt(warning, "stock_on_hand"),
+                                        ) {
+                                            tx.execute(
+                                                "UPDATE products_cache SET stock_on_hand = ?1 WHERE id = ?2",
+                                                params![stock, pid],
+                                            )
+                                            .map_err(|err| {
+                                                format!("Failed applying stock warning balance for {pid}: {err}")
+                                            })?;
+                                        }
                                     }
                                 }
                             }
@@ -1590,6 +1720,23 @@ pub fn discard_conflict_item(conn: &mut Connection, outbox_id: &str) -> Result<(
                 .map_err(|err| format!("Failed deleting conflicted inventory movement: {err}"))?;
             }
             "counter_sale" => {
+                tx.execute(
+                    "DELETE FROM payments_cache WHERE counter_sale_id = ?1 AND sync_state = 'pending'",
+                    params![entity_id],
+                )
+                .map_err(|err| {
+                    format!("Failed deleting conflicted counter sale linked payments: {err}")
+                })?;
+                tx.execute(
+                    "DELETE FROM inventory_movements_cache
+                     WHERE reference_type IN ('counter_sale', 'counter_sale_void')
+                       AND reference_id = ?1
+                       AND sync_status = 'pending'",
+                    params![entity_id],
+                )
+                .map_err(|err| {
+                    format!("Failed deleting conflicted counter sale movements: {err}")
+                })?;
                 tx.execute(
                     "DELETE FROM counter_sale_items_cache WHERE counter_sale_id = ?1",
                     params![entity_id],
@@ -2408,5 +2555,520 @@ mod tests {
         let failed_items = list_outbox_items(&conn, Some("failed")).expect("failed outbox");
         assert_eq!(failed_items.len(), 1);
         assert_eq!(failed_items[0].error_code.as_deref(), Some("module_disabled"));
+    }
+
+    #[test]
+    fn counter_sale_create_vat_sc_split_tender_and_single_outbox_op() {
+        use crate::db::models::{
+            CreateCounterSaleInput, CreateCounterSaleItemInput, CreateCounterSalePaymentInput,
+        };
+        use crate::db::mutations::{calculate_retail_discount, create_local_counter_sale};
+        use crate::db::queries::{get_client_unpaid_service_records, list_payments};
+
+        let mut conn = setup_db();
+        conn.execute(
+            "INSERT INTO organization_cache (id, name, tax_status, default_currency, enabled_modules_json, updated_at)
+             VALUES ('org-1', 'Smile Craft', 'vat_registered', 'PHP', '[\"retail_inventory\",\"counter_checkout\"]', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert vat org");
+        conn.execute(
+            "INSERT INTO clients_cache (id, full_name, sync_state, updated_at)
+             VALUES ('c-1', 'Lola Nena', 'synced', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert client");
+        conn.execute(
+            "INSERT INTO products_cache (id, organization_id, name, sku, barcode, unit, cost_price_centavos, selling_price_centavos, track_inventory, stock_on_hand, low_stock_threshold, is_active, updated_at)
+             VALUES ('p-1', 'org-1', 'Whitening Kit', 'WK-1', '48001', 'box', 40000, 112000, 1, 3, 1, 1, '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert product");
+        conn.execute(
+            "INSERT INTO service_records_cache (id, client_id, service_name, gross_fee_centavos, net_payable_centavos, recorded_at, sync_state, updated_at)
+             VALUES ('sr-1', 'c-1', 'Checkup', 50000, 50000, '2026-12-27T08:00:00Z', 'synced', '2026-12-27T08:00:00Z')",
+            [],
+        )
+        .expect("insert unpaid visit");
+
+        // Exact centavo parity matrix sanity check (VAT + SC on 1120.00 -> -120 VAT, -200 SC, 800 net)
+        let calc = calculate_retail_discount(112000, "senior_citizen", None, true)
+            .expect("vat sc calc");
+        assert_eq!(calc.vat_exempt_amount_centavos, 12000);
+        assert_eq!(calc.discount_amount_centavos, 20000);
+        assert_eq!(calc.net_amount_centavos, 80000);
+
+        // Guardrail: reject stock > on hand
+        assert!(create_local_counter_sale(
+            &mut conn,
+            CreateCounterSaleInput {
+                client_id: Some("c-1".to_string()),
+                items: vec![CreateCounterSaleItemInput {
+                    item_type: "product".to_string(),
+                    product_id: Some("p-1".to_string()),
+                    service_record_id: None,
+                    description: None,
+                    quantity: Some(4),
+                    unit_price_centavos: None,
+                    settlement_centavos: None,
+                }],
+                discount_type: None,
+                discount_value: None,
+                osca_pwd_id: None,
+                notes: None,
+                payments: vec![CreateCounterSalePaymentInput {
+                    method: "cash".to_string(),
+                    amount_centavos: 448000,
+                    tendered_centavos: None,
+                    reference_no: None,
+                }],
+                user_id: Some("u-1".to_string()),
+                actor_name: Some("Cashier".to_string()),
+            },
+        )
+        .is_err());
+
+        // Guardrail: reject visit overpayment
+        assert!(create_local_counter_sale(
+            &mut conn,
+            CreateCounterSaleInput {
+                client_id: Some("c-1".to_string()),
+                items: vec![CreateCounterSaleItemInput {
+                    item_type: "service_record".to_string(),
+                    product_id: None,
+                    service_record_id: Some("sr-1".to_string()),
+                    description: None,
+                    quantity: None,
+                    unit_price_centavos: None,
+                    settlement_centavos: Some(60000),
+                }],
+                discount_type: None,
+                discount_value: None,
+                osca_pwd_id: None,
+                notes: None,
+                payments: vec![CreateCounterSalePaymentInput {
+                    method: "cash".to_string(),
+                    amount_centavos: 60000,
+                    tendered_centavos: None,
+                    reference_no: None,
+                }],
+                user_id: Some("u-1".to_string()),
+                actor_name: Some("Cashier".to_string()),
+            },
+        )
+        .is_err());
+
+        // Mixed cart: 1x Whitening Kit (1120 -> VAT -120, SC -200 -> 800) + unpaid visit (500, NO double discount) = 1300
+        // Split tender: Cash 800 (tendered 1000, change 200) + GCash 500
+        let sale = create_local_counter_sale(
+            &mut conn,
+            CreateCounterSaleInput {
+                client_id: Some("c-1".to_string()),
+                items: vec![
+                    CreateCounterSaleItemInput {
+                        item_type: "product".to_string(),
+                        product_id: Some("p-1".to_string()),
+                        service_record_id: None,
+                        description: None,
+                        quantity: Some(1),
+                        unit_price_centavos: None,
+                        settlement_centavos: None,
+                    },
+                    CreateCounterSaleItemInput {
+                        item_type: "service_record".to_string(),
+                        product_id: None,
+                        service_record_id: Some("sr-1".to_string()),
+                        description: None,
+                        quantity: None,
+                        unit_price_centavos: None,
+                        settlement_centavos: Some(50000),
+                    },
+                ],
+                discount_type: Some("senior_citizen".to_string()),
+                discount_value: None,
+                osca_pwd_id: Some("OSCA-123".to_string()),
+                notes: Some("Mixed cart test".to_string()),
+                payments: vec![
+                    CreateCounterSalePaymentInput {
+                        method: "cash".to_string(),
+                        amount_centavos: 80000,
+                        tendered_centavos: Some(100000),
+                        reference_no: None,
+                    },
+                    CreateCounterSalePaymentInput {
+                        method: "gcash".to_string(),
+                        amount_centavos: 50000,
+                        tendered_centavos: None,
+                        reference_no: Some("GC-8899".to_string()),
+                    },
+                ],
+                user_id: Some("u-1".to_string()),
+                actor_name: Some("Cashier".to_string()),
+            },
+        )
+        .expect("create mixed counter sale");
+
+        assert_eq!(sale.retail_gross_centavos, 112000);
+        assert_eq!(sale.retail_vat_exempt_centavos, 12000);
+        assert_eq!(sale.retail_discount_centavos, 20000);
+        assert_eq!(sale.retail_net_centavos, 80000);
+        assert_eq!(sale.service_settlement_centavos, 50000);
+        assert_eq!(sale.grand_total_centavos, 130000);
+        assert_eq!(sale.change_centavos, 20000);
+        assert_eq!(sale.tax_status_snapshot, "vat");
+        assert!(sale
+            .provisional_slip_number
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("PROV-SLIP-"));
+
+        // Stock deducted locally (3 -> 2)
+        let stock_now: i64 = conn
+            .query_row("SELECT stock_on_hand FROM products_cache WHERE id = 'p-1'", [], |r| r.get(0))
+            .expect("stock after sale");
+        assert_eq!(stock_now, 2);
+
+        // Visit balance immediately drops to 0 via provisional linked payment
+        let unpaid = get_client_unpaid_service_records(&conn, "c-1").expect("unpaid visits");
+        assert!(unpaid.is_empty());
+
+        let pays = list_payments(&conn, None, Some("c-1")).expect("list linked payments");
+        assert_eq!(pays.len(), 1);
+        assert_eq!(pays[0].counter_sale_id.as_deref(), Some(sale.id.as_str()));
+        assert_eq!(pays[0].counter_sale_slip_number, sale.provisional_slip_number);
+
+        // Exactly ONE outbox entry (counter_sale.create — zero duplicate movement/payment ops)
+        let outbox = list_outbox_items(&conn, Some("pending")).expect("pending outbox");
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].entity_type, "counter_sale");
+        assert_eq!(outbox[0].action, "create");
+        assert_eq!(outbox[0].entity_id, sale.id);
+    }
+
+    #[test]
+    fn offline_create_then_void_enforces_permissions_restocks_and_reconciles_cleanly() {
+        use crate::db::models::{
+            CreateCounterSaleInput, CreateCounterSaleItemInput, CreateCounterSalePaymentInput,
+            VoidCounterSaleInput,
+        };
+        use crate::db::mutations::{create_local_counter_sale, void_local_counter_sale};
+        use crate::db::queries::{list_counter_sales, list_payments};
+
+        let mut conn = setup_db();
+        conn.execute(
+            "INSERT INTO organization_cache (id, name, tax_status, default_currency, enabled_modules_json, updated_at)
+             VALUES ('org-1', 'Clinic', 'non_vat', 'PHP', '[\"retail_inventory\",\"counter_checkout\"]', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert org");
+        conn.execute(
+            "INSERT INTO clients_cache (id, full_name, sync_state, updated_at)
+             VALUES ('c-1', 'Maria', 'synced', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert client");
+        conn.execute(
+            "INSERT INTO products_cache (id, organization_id, name, unit, selling_price_centavos, track_inventory, stock_on_hand, low_stock_threshold, is_active, updated_at)
+             VALUES ('p-1', 'org-1', 'Cream', 'tube', 25000, 1, 5, 1, 1, '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert product");
+        conn.execute(
+            "INSERT INTO service_records_cache (id, client_id, service_name, gross_fee_centavos, net_payable_centavos, recorded_at, sync_state, updated_at)
+             VALUES ('sr-1', 'c-1', 'Consult', 50000, 50000, '2026-12-27T08:00:00Z', 'synced', '2026-12-27T08:00:00Z')",
+            [],
+        )
+        .expect("insert service record");
+
+        let sale = create_local_counter_sale(
+            &mut conn,
+            CreateCounterSaleInput {
+                client_id: Some("c-1".to_string()),
+                items: vec![
+                    CreateCounterSaleItemInput {
+                        item_type: "product".to_string(),
+                        product_id: Some("p-1".to_string()),
+                        service_record_id: None,
+                        description: None,
+                        quantity: Some(2),
+                        unit_price_centavos: None,
+                        settlement_centavos: None,
+                    },
+                    CreateCounterSaleItemInput {
+                        item_type: "service_record".to_string(),
+                        product_id: None,
+                        service_record_id: Some("sr-1".to_string()),
+                        description: None,
+                        quantity: None,
+                        unit_price_centavos: None,
+                        settlement_centavos: Some(50000),
+                    },
+                ],
+                discount_type: None,
+                discount_value: None,
+                osca_pwd_id: None,
+                notes: None,
+                payments: vec![CreateCounterSalePaymentInput {
+                    method: "cash".to_string(),
+                    amount_centavos: 100000,
+                    tendered_centavos: Some(100000),
+                    reference_no: None,
+                }],
+                user_id: Some("u-staff".to_string()),
+                actor_name: Some("Staff".to_string()),
+            },
+        )
+        .expect("create offline sale");
+
+        // Staff without void_payments cannot void
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('user_profile_json', ?1)",
+            params![r#"{"id":"u-staff","role":"staff","permissions":{"void_payments":false}}"#],
+        )
+        .expect("set staff profile");
+        assert!(void_local_counter_sale(
+            &mut conn,
+            VoidCounterSaleInput {
+                sale_id: sale.id.clone(),
+                reason: "Oops".to_string(),
+                user_id: Some("u-staff".to_string()),
+                actor_name: Some("Staff".to_string()),
+            },
+        )
+        .is_err());
+
+        // Owner with void_payments can void
+        conn.execute(
+            "UPDATE app_meta SET value = ?1 WHERE key = 'user_profile_json'",
+            params![r#"{"id":"u-owner","role":"owner","permissions":{"void_payments":true}}"#],
+        )
+        .expect("set owner profile");
+
+        let voided = void_local_counter_sale(
+            &mut conn,
+            VoidCounterSaleInput {
+                sale_id: sale.id.clone(),
+                reason: "Duplicate checkout".to_string(),
+                user_id: Some("u-owner".to_string()),
+                actor_name: Some("Owner".to_string()),
+            },
+        )
+        .expect("void offline sale");
+        assert_eq!(voided.status, "voided");
+
+        // Duplicate void rejected
+        assert!(void_local_counter_sale(
+            &mut conn,
+            VoidCounterSaleInput {
+                sale_id: sale.id.clone(),
+                reason: "Again".to_string(),
+                user_id: Some("u-owner".to_string()),
+                actor_name: Some("Owner".to_string()),
+            },
+        )
+        .is_err());
+
+        // Stock restocked locally (5 - 2 + 2 = 5) and linked payment voided
+        let stock_after_void: i64 = conn
+            .query_row("SELECT stock_on_hand FROM products_cache WHERE id = 'p-1'", [], |r| r.get(0))
+            .expect("stock restocked");
+        assert_eq!(stock_after_void, 5);
+        assert_eq!(list_payments(&conn, None, Some("c-1")).expect("pays")[0].status, "voided");
+
+        // Outbox has create + void in chronological order
+        let pending = list_pending_outbox_chronological(&conn).expect("pending outbox");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].action, "create");
+        assert_eq!(pending[1].action, "void");
+
+        // Reconcile CREATE first -> remaps pending VOID's entity_id & payload.counter_sale_id AND preserves local voided status
+        let srv_sale = "01j000000000000000000sale1";
+        apply_sync_results(
+            &mut conn,
+            vec![SyncOperationResult {
+                idempotency_key: pending[0].idempotency_key.clone(),
+                entity_type: "counter_sale".to_string(),
+                local_id: sale.id.clone(),
+                server_id: Some(srv_sale.to_string()),
+                status: "applied".to_string(),
+                replayed: false,
+                record: Some(json!({
+                    "counter_sale": {
+                        "id": srv_sale,
+                        "client_id": "c-1",
+                        "slip_number": "SLIP-20261227-0001",
+                        "status": "completed",
+                        "retail_gross_centavos": 50000,
+                        "retail_net_centavos": 50000,
+                        "service_settlement_centavos": 50000,
+                        "grand_total_centavos": 100000,
+                        "total_paid_centavos": 100000,
+                        "completed_at": "2026-12-27T09:00:00Z",
+                        "items": [],
+                        "payments": []
+                    },
+                    "linked_payments": [{
+                        "id": "srv-pay-1",
+                        "service_record_id": "sr-1",
+                        "counter_sale_id": srv_sale,
+                        "client_id": "c-1",
+                        "amount_centavos": 50000,
+                        "method": "cash",
+                        "status": "confirmed",
+                        "paid_at": "2026-12-27T09:00:00Z"
+                    }]
+                })),
+                error_code: None,
+                message: None,
+            }],
+            None,
+        )
+        .expect("reconcile create while void pending");
+
+        let still_pending = list_pending_outbox_chronological(&conn).expect("remaining void");
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].entity_id, srv_sale);
+        let void_payload: Value =
+            serde_json::from_str(&still_pending[0].payload_json).expect("parse void payload");
+        assert_eq!(
+            void_payload.get("counter_sale_id").and_then(|v| v.as_str()),
+            Some(srv_sale)
+        );
+        let mid_sales = list_counter_sales(&conn, None, None).expect("mid sales");
+        assert_eq!(mid_sales[0].status, "voided");
+
+        // Now reconcile VOID -> zero duplicate payments, movements synced, stock = 5
+        apply_sync_results(
+            &mut conn,
+            vec![SyncOperationResult {
+                idempotency_key: still_pending[0].idempotency_key.clone(),
+                entity_type: "counter_sale".to_string(),
+                local_id: srv_sale.to_string(),
+                server_id: Some(srv_sale.to_string()),
+                status: "applied".to_string(),
+                replayed: false,
+                record: Some(json!({
+                    "counter_sale": {
+                        "id": srv_sale,
+                        "client_id": "c-1",
+                        "slip_number": "SLIP-20261227-0001",
+                        "status": "voided",
+                        "void_reason": "Duplicate checkout",
+                        "retail_gross_centavos": 50000,
+                        "retail_net_centavos": 50000,
+                        "service_settlement_centavos": 50000,
+                        "grand_total_centavos": 100000,
+                        "total_paid_centavos": 100000,
+                        "completed_at": "2026-12-27T09:00:00Z",
+                        "items": [],
+                        "payments": []
+                    },
+                    "restocked_products": [{
+                        "id": "p-1",
+                        "name": "Cream",
+                        "unit": "tube",
+                        "selling_price_centavos": 25000,
+                        "track_inventory": true,
+                        "stock_on_hand": 5,
+                        "low_stock_threshold": 1,
+                        "is_active": true,
+                        "updated_at": "2026-12-27T09:05:00Z"
+                    }],
+                    "linked_payments": [{
+                        "id": "srv-pay-1",
+                        "service_record_id": "sr-1",
+                        "counter_sale_id": srv_sale,
+                        "client_id": "c-1",
+                        "amount_centavos": 50000,
+                        "method": "cash",
+                        "status": "voided",
+                        "paid_at": "2026-12-27T09:00:00Z"
+                    }]
+                })),
+                error_code: None,
+                message: None,
+            }],
+            Some("2026-12-27T09:05:00Z".to_string()),
+        )
+        .expect("reconcile void");
+
+        let final_pays = list_payments(&conn, None, Some("c-1")).expect("final payments");
+        assert_eq!(final_pays.len(), 1);
+        assert_eq!(final_pays[0].id, "srv-pay-1");
+        assert_eq!(final_pays[0].status, "voided");
+
+        let pending_movs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inventory_movements_cache WHERE sync_status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count pending movements");
+        assert_eq!(pending_movs, 0);
+    }
+
+    #[test]
+    fn daily_closeout_reconciles_standalone_payments_and_counter_sales_without_double_counting() {
+        use crate::db::queries::get_daily_closeout_summary;
+
+        let conn = setup_db();
+        let target_date = "2026-12-27";
+        let ts = format!("{target_date} 10:00:00");
+
+        // Standalone confirmed service payment: Cash 1000
+        conn.execute(
+            "INSERT INTO payments_cache (id, service_record_id, counter_sale_id, client_id, amount_centavos, method, status, official_receipt_no, paid_at, sync_state, updated_at)
+             VALUES ('p-standalone', 'sr-1', NULL, 'c-1', 100000, 'cash', 'confirmed', 'AR-1', ?1, 'synced', ?1)",
+            params![ts],
+        )
+        .expect("insert standalone payment");
+
+        // Linked payment under counter sale (MUST NOT be double counted!)
+        conn.execute(
+            "INSERT INTO payments_cache (id, service_record_id, counter_sale_id, client_id, amount_centavos, method, status, paid_at, sync_state, updated_at)
+             VALUES ('p-linked', 'sr-2', 'cs-1', 'c-1', 50000, 'cash', 'confirmed', ?1, 'pending', ?1)",
+            params![ts],
+        )
+        .expect("insert linked payment");
+
+        // Completed counter sale: retail 800 + service 500 = 1300 (Cash 800 + GCash 500)
+        conn.execute(
+            "INSERT INTO counter_sales_cache (id, status, retail_gross_centavos, retail_net_centavos, service_settlement_centavos, grand_total_centavos, total_paid_centavos, completed_at, sync_status, updated_at)
+             VALUES ('cs-1', 'completed', 80000, 80000, 50000, 130000, 130000, ?1, 'pending', ?1)",
+            params![ts],
+        )
+        .expect("insert completed sale");
+        conn.execute(
+            "INSERT INTO counter_sale_payments_cache (id, counter_sale_id, method, amount_centavos, tendered_centavos, change_centavos)
+             VALUES ('csp-1', 'cs-1', 'cash', 80000, 80000, 0), ('csp-2', 'cs-1', 'gcash', 50000, 50000, 0)",
+            [],
+        )
+        .expect("insert split tenders");
+
+        // Voided counter sale (MUST be excluded from totals, counted in voided_slips_count)
+        conn.execute(
+            "INSERT INTO counter_sales_cache (id, status, retail_gross_centavos, retail_net_centavos, service_settlement_centavos, grand_total_centavos, total_paid_centavos, completed_at, sync_status, updated_at)
+             VALUES ('cs-void', 'voided', 99900, 99900, 0, 99900, 99900, ?1, 'synced', ?1)",
+            params![ts],
+        )
+        .expect("insert voided sale");
+
+        let summary = get_daily_closeout_summary(&conn, target_date).expect("closeout summary");
+        assert_eq!(summary.service_revenue_centavos, 150000); // 1000 standalone + 500 linked
+        assert_eq!(summary.retail_revenue_centavos, 80000);
+        assert_eq!(summary.total_collected_centavos, 230000);
+        assert_eq!(
+            summary.service_revenue_centavos + summary.retail_revenue_centavos,
+            summary.total_collected_centavos
+        );
+        let method_sum: i64 = summary.by_method.iter().map(|m| m.total_centavos).sum();
+        assert_eq!(method_sum, 230000);
+        assert_eq!(summary.by_method[0].method, "cash");
+        assert_eq!(summary.by_method[0].total_centavos, 180000); // 1000 + 800
+        assert_eq!(summary.by_method[1].method, "gcash");
+        assert_eq!(summary.by_method[1].total_centavos, 50000);
+        assert_eq!(summary.completed_slips_count, 1);
+        assert_eq!(summary.voided_slips_count, 1);
+        assert_eq!(summary.pending_counter_sales_count, 1);
     }
 }

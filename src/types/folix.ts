@@ -189,6 +189,7 @@ export type PaymentRow = {
     id: string;
     serviceRecordId: string;
     counterSaleId?: string | null;
+    counterSaleSlipNumber?: string | null;
     clientId: string;
     clientName: string;
     serviceName: string | null;
@@ -301,6 +302,112 @@ export type StockWarning = {
     productName: string;
     sku: string | null;
     stockOnHand: number;
+};
+
+// ---------------------------------------------------------------------------
+// Counter Checkout DTOs
+// ---------------------------------------------------------------------------
+
+export type CounterSaleItemType = 'product' | 'custom' | 'service_record';
+
+export type CounterSaleMethod =
+    'cash' | 'gcash' | 'card' | 'bank_transfer' | 'hmo';
+
+export type CounterSaleItemRecord = {
+    id: string;
+    counterSaleId: string;
+    itemType: CounterSaleItemType | string;
+    productId: string | null;
+    serviceRecordId: string | null;
+    description: string;
+    skuSnapshot: string | null;
+    unitSnapshot: string | null;
+    quantity: number;
+    unitPriceCentavos: number;
+    unitCostCentavos: number;
+    lineTotalCentavos: number;
+};
+
+export type CounterSalePaymentRecord = {
+    id: string;
+    counterSaleId: string;
+    method: CounterSaleMethod | string;
+    amountCentavos: number;
+    tenderedCentavos: number | null;
+    changeCentavos: number;
+    referenceNo: string | null;
+};
+
+export type CounterSaleRecord = {
+    id: string;
+    serverId: string | null;
+    organizationId: string;
+    clientId: string | null;
+    clientName: string | null;
+    clientPhone: string | null;
+    userId: string | null;
+    cashierName: string | null;
+    idempotencyKey: string | null;
+    slipNumber: string | null;
+    provisionalSlipNumber: string | null;
+    status: 'completed' | 'voided' | string;
+    retailGrossCentavos: number;
+    retailVatExemptCentavos: number;
+    retailDiscountCentavos: number;
+    retailNetCentavos: number;
+    serviceSettlementCentavos: number;
+    grandTotalCentavos: number;
+    totalPaidCentavos: number;
+    changeCentavos: number;
+    discountType: string;
+    discountValue: number | null;
+    oscaPwdId: string | null;
+    taxStatusSnapshot: 'vat' | 'non_vat' | string;
+    notes: string | null;
+    completedAt: string;
+    voidedAt: string | null;
+    voidedBy: string | null;
+    voidReason: string | null;
+    syncStatus: 'synced' | 'pending' | 'failed' | 'conflict' | string;
+    updatedAt: string;
+    items: CounterSaleItemRecord[];
+    payments: CounterSalePaymentRecord[];
+};
+
+export type CreateCounterSaleItemInput = {
+    itemType: CounterSaleItemType;
+    productId?: string | null;
+    serviceRecordId?: string | null;
+    description?: string | null;
+    quantity?: number | null;
+    unitPriceCentavos?: number | null;
+    settlementCentavos?: number | null;
+};
+
+export type CreateCounterSalePaymentInput = {
+    method: CounterSaleMethod;
+    amountCentavos: number;
+    tenderedCentavos?: number | null;
+    referenceNo?: string | null;
+};
+
+export type CreateCounterSaleInput = {
+    clientId?: string | null;
+    items: CreateCounterSaleItemInput[];
+    discountType?: string | null;
+    discountValue?: number | null;
+    oscaPwdId?: string | null;
+    notes?: string | null;
+    payments: CreateCounterSalePaymentInput[];
+    userId?: string | null;
+    actorName?: string | null;
+};
+
+export type VoidCounterSaleInput = {
+    saleId: string;
+    reason: string;
+    userId?: string | null;
+    actorName?: string | null;
 };
 
 // ---------------------------------------------------------------------------
@@ -538,6 +645,11 @@ export type DailyCloseoutSummary = {
     syncedPaymentCount: number;
     pendingPaymentCount: number;
     provisionalPaymentCount: number;
+    serviceRevenueCentavos: number;
+    retailRevenueCentavos: number;
+    completedSlipsCount: number;
+    voidedSlipsCount: number;
+    pendingCounterSalesCount: number;
 };
 
 export type RestoreBackupResult = {

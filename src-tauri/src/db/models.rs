@@ -101,6 +101,11 @@ pub struct DailyCloseoutSummary {
     pub synced_payment_count: i64,
     pub pending_payment_count: i64,
     pub provisional_payment_count: i64,
+    pub service_revenue_centavos: i64,
+    pub retail_revenue_centavos: i64,
+    pub completed_slips_count: i64,
+    pub voided_slips_count: i64,
+    pub pending_counter_sales_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +243,7 @@ pub struct PaymentRow {
     pub id: String,
     pub service_record_id: String,
     pub counter_sale_id: Option<String>,
+    pub counter_sale_slip_number: Option<String>,
     pub client_id: String,
     pub client_name: String,
     pub service_name: Option<String>,
@@ -440,6 +446,121 @@ pub struct RecordInventoryMovementInput {
     pub occurred_at: Option<String>,
     pub actor_name: Option<String>,
     pub user_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Counter Checkout DTOs (camelCase for React UI)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterSaleItemRecord {
+    pub id: String,
+    pub counter_sale_id: String,
+    pub item_type: String,
+    pub product_id: Option<String>,
+    pub service_record_id: Option<String>,
+    pub description: String,
+    pub sku_snapshot: Option<String>,
+    pub unit_snapshot: Option<String>,
+    pub quantity: i64,
+    pub unit_price_centavos: i64,
+    pub unit_cost_centavos: i64,
+    pub line_total_centavos: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterSalePaymentRecord {
+    pub id: String,
+    pub counter_sale_id: String,
+    pub method: String,
+    pub amount_centavos: i64,
+    pub tendered_centavos: Option<i64>,
+    pub change_centavos: i64,
+    pub reference_no: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterSaleRecord {
+    pub id: String,
+    pub server_id: Option<String>,
+    pub organization_id: String,
+    pub client_id: Option<String>,
+    pub client_name: Option<String>,
+    pub client_phone: Option<String>,
+    pub user_id: Option<String>,
+    pub cashier_name: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub slip_number: Option<String>,
+    pub provisional_slip_number: Option<String>,
+    pub status: String,
+    pub retail_gross_centavos: i64,
+    pub retail_vat_exempt_centavos: i64,
+    pub retail_discount_centavos: i64,
+    pub retail_net_centavos: i64,
+    pub service_settlement_centavos: i64,
+    pub grand_total_centavos: i64,
+    pub total_paid_centavos: i64,
+    pub change_centavos: i64,
+    pub discount_type: String,
+    pub discount_value: Option<f64>,
+    pub osca_pwd_id: Option<String>,
+    pub tax_status_snapshot: String,
+    pub notes: Option<String>,
+    pub completed_at: String,
+    pub voided_at: Option<String>,
+    pub voided_by: Option<String>,
+    pub void_reason: Option<String>,
+    pub sync_status: String,
+    pub updated_at: String,
+    pub items: Vec<CounterSaleItemRecord>,
+    pub payments: Vec<CounterSalePaymentRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCounterSaleItemInput {
+    pub item_type: String,
+    pub product_id: Option<String>,
+    pub service_record_id: Option<String>,
+    pub description: Option<String>,
+    pub quantity: Option<i64>,
+    pub unit_price_centavos: Option<i64>,
+    pub settlement_centavos: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCounterSalePaymentInput {
+    pub method: String,
+    pub amount_centavos: i64,
+    pub tendered_centavos: Option<i64>,
+    pub reference_no: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCounterSaleInput {
+    pub client_id: Option<String>,
+    pub items: Vec<CreateCounterSaleItemInput>,
+    pub discount_type: Option<String>,
+    pub discount_value: Option<f64>,
+    pub osca_pwd_id: Option<String>,
+    pub notes: Option<String>,
+    pub payments: Vec<CreateCounterSalePaymentInput>,
+    pub user_id: Option<String>,
+    pub actor_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoidCounterSaleInput {
+    pub sale_id: String,
+    pub reason: String,
+    pub user_id: Option<String>,
+    pub actor_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
