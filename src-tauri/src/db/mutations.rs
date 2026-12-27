@@ -604,8 +604,19 @@ pub fn create_payment_local(
         .unwrap_or(None)
         .unwrap_or_else(|| "PHP".to_string());
 
-    let mut sr_info: Option<(String, i64, i64, String, i64, i64, Option<String>, bool, i64)> =
-        None;
+    struct ServiceRecordBillingInfo {
+        service_name: String,
+        gross_fee_centavos: i64,
+        vat_exempt_centavos: i64,
+        discount_type: String,
+        discount_amount_centavos: i64,
+        net_payable_centavos: i64,
+        osca_pwd_id: Option<String>,
+        is_vat_exempt_applied: bool,
+        remaining_balance_centavos: i64,
+    }
+
+    let mut sr_info: Option<ServiceRecordBillingInfo> = None;
 
     if !service_record_id.is_empty() {
         let row = tx
@@ -652,17 +663,17 @@ pub fn create_payment_local(
         }
 
         let remaining_after = (row.5 - existing_paid - input.amount_centavos).max(0);
-        sr_info = Some((
-            row.0,
-            row.1,
-            row.2,
-            row.3,
-            row.4,
-            row.5,
-            row.6,
-            row.7,
-            remaining_after,
-        ));
+        sr_info = Some(ServiceRecordBillingInfo {
+            service_name: row.0,
+            gross_fee_centavos: row.1,
+            vat_exempt_centavos: row.2,
+            discount_type: row.3,
+            discount_amount_centavos: row.4,
+            net_payable_centavos: row.5,
+            osca_pwd_id: row.6,
+            is_vat_exempt_applied: row.7,
+            remaining_balance_centavos: remaining_after,
+        });
     }
 
     tx.execute(
@@ -710,7 +721,7 @@ pub fn create_payment_local(
         service_record_id,
         client_id,
         client_name,
-        service_name: sr_info.as_ref().map(|s| s.0.clone()),
+        service_name: sr_info.as_ref().map(|s| s.service_name.clone()),
         amount_centavos: input.amount_centavos,
         currency,
         method,
@@ -723,13 +734,13 @@ pub fn create_payment_local(
         paid_at,
         sync_state: "pending".to_string(),
         updated_at: now,
-        gross_fee_centavos: sr_info.as_ref().map(|s| s.1),
-        vat_exempt_centavos: sr_info.as_ref().map(|s| s.2),
-        discount_type: sr_info.as_ref().map(|s| s.3.clone()),
-        discount_amount_centavos: sr_info.as_ref().map(|s| s.4),
-        net_payable_centavos: sr_info.as_ref().map(|s| s.5),
-        osca_pwd_id: sr_info.as_ref().and_then(|s| s.6.clone()),
-        is_vat_exempt_applied: sr_info.as_ref().map(|s| s.7),
-        remaining_balance_centavos: sr_info.as_ref().map(|s| s.8),
+        gross_fee_centavos: sr_info.as_ref().map(|s| s.gross_fee_centavos),
+        vat_exempt_centavos: sr_info.as_ref().map(|s| s.vat_exempt_centavos),
+        discount_type: sr_info.as_ref().map(|s| s.discount_type.clone()),
+        discount_amount_centavos: sr_info.as_ref().map(|s| s.discount_amount_centavos),
+        net_payable_centavos: sr_info.as_ref().map(|s| s.net_payable_centavos),
+        osca_pwd_id: sr_info.as_ref().and_then(|s| s.osca_pwd_id.clone()),
+        is_vat_exempt_applied: sr_info.as_ref().map(|s| s.is_vat_exempt_applied),
+        remaining_balance_centavos: sr_info.as_ref().map(|s| s.remaining_balance_centavos),
     })
 }

@@ -39,40 +39,6 @@ mod backend {
     }
 }
 
-/// Deterministic thread-local store used exclusively under `#[cfg(test)]` so
-/// unit tests never touch the developer's OS Credential Manager / Keychain.
-#[cfg(test)]
-mod backend {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static TEST_TOKEN: RefCell<Option<String>> = const { RefCell::new(None) };
-    }
-
-    pub fn save(token: &str) -> Result<(), String> {
-        TEST_TOKEN.with(|slot| {
-            *slot.borrow_mut() = Some(token.to_string());
-        });
-        Ok(())
-    }
-
-    pub fn get() -> Result<Option<String>, String> {
-        TEST_TOKEN.with(|slot| {
-            Ok(slot
-                .borrow()
-                .clone()
-                .filter(|value| !value.trim().is_empty()))
-        })
-    }
-
-    pub fn clear() -> Result<(), String> {
-        TEST_TOKEN.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-        Ok(())
-    }
-}
-
 pub fn save_token(token: &str) -> Result<(), String> {
     backend::save(token)
 }
@@ -110,4 +76,38 @@ pub fn migrate_legacy_token_from_meta(conn: &Connection) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Deterministic thread-local store used exclusively under `#[cfg(test)]` so
+/// unit tests never touch the developer's OS Credential Manager / Keychain.
+#[cfg(test)]
+mod backend {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TEST_TOKEN: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn save(token: &str) -> Result<(), String> {
+        TEST_TOKEN.with(|slot| {
+            *slot.borrow_mut() = Some(token.to_string());
+        });
+        Ok(())
+    }
+
+    pub fn get() -> Result<Option<String>, String> {
+        TEST_TOKEN.with(|slot| {
+            Ok(slot
+                .borrow()
+                .clone()
+                .filter(|value| !value.trim().is_empty()))
+        })
+    }
+
+    pub fn clear() -> Result<(), String> {
+        TEST_TOKEN.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        Ok(())
+    }
 }

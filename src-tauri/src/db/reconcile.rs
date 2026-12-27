@@ -445,10 +445,10 @@ pub fn apply_bootstrap_payload(
         .transaction()
         .map_err(|err| format!("Failed starting bootstrap transaction: {err}"))?;
 
-    if let Some(org) = &payload.organization {
-        if !org.is_null() {
-            upsert_org_tx(&tx, org)?;
-        }
+    if let Some(org) = &payload.organization
+        && !org.is_null()
+    {
+        upsert_org_tx(&tx, org)?;
     }
 
     for p in &payload.providers {
@@ -699,17 +699,15 @@ fn cascade_id_remap_tx(
         }
 
         let mut new_payload_json = row_payload_json.clone();
-        if let Some(field) = fk_field {
-            if let Ok(mut parsed) = serde_json::from_str::<Value>(&row_payload_json) {
-                if let Some(obj) = parsed.as_object_mut() {
-                    if obj.get(field).and_then(|v| v.as_str()) == Some(local_id) {
-                        obj.insert(field.to_string(), Value::String(server_id.to_string()));
-                        if let Ok(updated_json) = serde_json::to_string(&parsed) {
-                            new_payload_json = updated_json;
-                            changed = true;
-                        }
-                    }
-                }
+        if let Some(field) = fk_field
+            && let Ok(mut parsed) = serde_json::from_str::<Value>(&row_payload_json)
+            && let Some(obj) = parsed.as_object_mut()
+            && obj.get(field).and_then(|v| v.as_str()) == Some(local_id)
+        {
+            obj.insert(field.to_string(), Value::String(server_id.to_string()));
+            if let Ok(updated_json) = serde_json::to_string(&parsed) {
+                new_payload_json = updated_json;
+                changed = true;
             }
         }
 
@@ -744,21 +742,22 @@ pub fn apply_sync_results(
                 )
                 .map_err(|err| format!("Failed removing synced outbox item: {err}"))?;
 
-                if let Some(server_id) = result.server_id.as_deref() {
-                    if !server_id.is_empty() && result.local_id != server_id {
-                        cascade_id_remap_tx(&tx, &result.entity_type, &result.local_id, server_id)?;
-                    }
+                if let Some(server_id) = result.server_id.as_deref()
+                    && !server_id.is_empty()
+                    && result.local_id != server_id
+                {
+                    cascade_id_remap_tx(&tx, &result.entity_type, &result.local_id, server_id)?;
                 }
 
-                if let Some(record) = &result.record {
-                    if !record.is_null() {
-                        match result.entity_type.as_str() {
-                            "client" => upsert_client_tx(&tx, record, true)?,
-                            "appointment" => upsert_appointment_tx(&tx, record, true)?,
-                            "service_record" => upsert_service_record_tx(&tx, record, true)?,
-                            "payment" => upsert_payment_tx(&tx, record, true)?,
-                            _ => {}
-                        }
+                if let Some(record) = &result.record
+                    && !record.is_null()
+                {
+                    match result.entity_type.as_str() {
+                        "client" => upsert_client_tx(&tx, record, true)?,
+                        "appointment" => upsert_appointment_tx(&tx, record, true)?,
+                        "service_record" => upsert_service_record_tx(&tx, record, true)?,
+                        "payment" => upsert_payment_tx(&tx, record, true)?,
+                        _ => {}
                     }
                 }
             }
@@ -810,15 +809,15 @@ pub fn apply_sync_results(
         }
     }
 
-    if let Some(ts) = server_time {
-        if !ts.trim().is_empty() {
-            tx.execute(
-                "INSERT INTO app_meta (key, value) VALUES ('last_synced_at', ?1)
+    if let Some(ts) = server_time
+        && !ts.trim().is_empty()
+    {
+        tx.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('last_synced_at', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![ts],
-            )
-            .map_err(|err| format!("Failed updating last_synced_at: {err}"))?;
-        }
+            params![ts],
+        )
+        .map_err(|err| format!("Failed updating last_synced_at: {err}"))?;
     }
 
     tx.commit()
@@ -956,12 +955,11 @@ pub fn discard_conflict_item(conn: &mut Connection, outbox_id: &str) -> Result<(
         mark_entity_sync_state_tx(&tx, &entity_type, &entity_id, "synced")?;
     }
 
-    if let Some(payload_str) = conflict_payload_json {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&payload_str) {
-            if let Some(sr) = parsed.get("service_record").filter(|v| v.is_object()) {
-                upsert_service_record_tx(&tx, sr, true)?;
-            }
-        }
+    if let Some(payload_str) = conflict_payload_json
+        && let Ok(parsed) = serde_json::from_str::<Value>(&payload_str)
+        && let Some(sr) = parsed.get("service_record").filter(|v| v.is_object())
+    {
+        upsert_service_record_tx(&tx, sr, true)?;
     }
 
     tx.execute("DELETE FROM sync_outbox WHERE id = ?1", params![outbox_id])

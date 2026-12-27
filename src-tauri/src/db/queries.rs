@@ -117,11 +117,11 @@ pub fn export_local_backup(
         return Err("Backup destination cannot overwrite the active database file.".to_string());
     }
 
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("Failed creating backup directory: {err}"))?;
-        }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed creating backup directory: {err}"))?;
     }
 
     if dest.exists() {
