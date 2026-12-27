@@ -2,7 +2,7 @@
     "name": "folix-desktop",
     "description": "Folix Desktop offline-first front-desk application",
     "private": true,
-    "version": "0.5.0",
+    "version": "0.6.0",
     "type": "module",
     "scripts": {
         "dev": "vite",
