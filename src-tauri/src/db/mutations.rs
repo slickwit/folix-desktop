@@ -1287,50 +1287,60 @@ pub fn create_local_counter_sale(
                     return Err("Product quantity must be at least 1.".to_string());
                 }
 
-                let prod: Option<(String, Option<String>, String, i64, i64, i64, i64, i64)> = tx
+                struct ProductCheckoutRow {
+                    name: String,
+                    sku: Option<String>,
+                    unit: String,
+                    cost_price: i64,
+                    selling_price: i64,
+                    track_inventory: bool,
+                    stock_on_hand: i64,
+                    is_active: bool,
+                }
+
+                let prod = tx
                     .query_row(
                         "SELECT name, sku, unit, COALESCE(cost_price_centavos, 0),
                                 selling_price_centavos, track_inventory, stock_on_hand, is_active
                          FROM products_cache WHERE id = ?1",
                         params![product_id],
                         |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                                r.get(7)?,
-                            ))
+                            Ok(ProductCheckoutRow {
+                                name: r.get(0)?,
+                                sku: r.get(1)?,
+                                unit: r.get(2)?,
+                                cost_price: r.get(3)?,
+                                selling_price: r.get(4)?,
+                                track_inventory: r.get::<_, i64>(5)? != 0,
+                                stock_on_hand: r.get(6)?,
+                                is_active: r.get::<_, i64>(7)? != 0,
+                            })
                         },
                     )
                     .optional()
-                    .map_err(|err| format!("Failed loading product: {err}"))?;
+                    .map_err(|err| format!("Failed loading product: {err}"))?
+                    .ok_or_else(|| "Product was not found in local catalog.".to_string())?;
 
-                let (name, sku, unit, cost_price, selling_price, track_raw, stock_on_hand, active_raw) =
-                    prod.ok_or_else(|| "Product was not found in local catalog.".to_string())?;
-
-                if active_raw == 0 {
-                    return Err(format!("'{name}' is inactive or unavailable."));
+                if !prod.is_active {
+                    return Err(format!("'{}' is inactive or unavailable.", prod.name));
                 }
 
-                let track_inventory = track_raw != 0;
-                if track_inventory {
-                    let entry = tracked_qty_by_product
-                        .entry(product_id.clone())
-                        .or_insert((0, stock_on_hand, name.clone()));
+                if prod.track_inventory {
+                    let entry = tracked_qty_by_product.entry(product_id.clone()).or_insert((
+                        0,
+                        prod.stock_on_hand,
+                        prod.name.clone(),
+                    ));
                     entry.0 += qty;
-                    if entry.0 > stock_on_hand {
+                    if entry.0 > prod.stock_on_hand {
                         return Err(format!(
                             "Insufficient stock for '{}'. Only {} left on hand.",
-                            entry.2, stock_on_hand
+                            entry.2, prod.stock_on_hand
                         ));
                     }
                 }
 
-                let unit_price = selling_price.max(0);
+                let unit_price = prod.selling_price.max(0);
                 let line_total = unit_price * qty;
                 retail_gross_centavos += line_total;
 
@@ -1345,14 +1355,14 @@ pub fn create_local_counter_sale(
                     item_type: "product".to_string(),
                     product_id: Some(product_id),
                     service_record_id: None,
-                    description: name,
-                    sku_snapshot: sku,
-                    unit_snapshot: Some(unit),
+                    description: prod.name,
+                    sku_snapshot: prod.sku,
+                    unit_snapshot: Some(prod.unit),
                     quantity: qty,
                     unit_price_centavos: unit_price,
-                    unit_cost_centavos: cost_price.max(0),
+                    unit_cost_centavos: prod.cost_price.max(0),
                     line_total_centavos: line_total,
-                    track_inventory,
+                    track_inventory: prod.track_inventory,
                     sr_client_id: None,
                 });
             }
@@ -1808,18 +1818,38 @@ pub fn void_local_counter_sale(
 
     check_void_permission_tx(&tx)?;
 
-    let sale_row: Option<(String, Option<String>, String, Option<String>, Option<String>)> = tx
+    struct CounterSaleVoidRow {
+        organization_id: String,
+        server_id: Option<String>,
+        status: String,
+        slip_number: Option<String>,
+        provisional_slip_number: Option<String>,
+    }
+
+    let sale = tx
         .query_row(
             "SELECT organization_id, server_id, status, slip_number, provisional_slip_number
              FROM counter_sales_cache WHERE id = ?1",
             params![input.sale_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok(CounterSaleVoidRow {
+                    organization_id: r.get(0)?,
+                    server_id: r.get(1)?,
+                    status: r.get(2)?,
+                    slip_number: r.get(3)?,
+                    provisional_slip_number: r.get(4)?,
+                })
+            },
         )
         .optional()
-        .map_err(|err| format!("Failed loading counter sale for void: {err}"))?;
+        .map_err(|err| format!("Failed loading counter sale for void: {err}"))?
+        .ok_or_else(|| "Counter slip not found in local database.".to_string())?;
 
-    let (organization_id, server_id, status, slip_number, provisional_slip_number) =
-        sale_row.ok_or_else(|| "Counter slip not found in local database.".to_string())?;
+    let organization_id = sale.organization_id;
+    let server_id = sale.server_id;
+    let status = sale.status;
+    let slip_number = sale.slip_number;
+    let provisional_slip_number = sale.provisional_slip_number;
 
     if status == "voided" {
         return Err("This slip has already been voided.".to_string());
